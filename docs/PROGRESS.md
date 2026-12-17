@@ -12,7 +12,7 @@
 | **M1：最小可玩跳弹原型** | `model` / `engine` / `PlayerController` + 简易战场渲染与跳弹 | **成员 A 实体体系、物理引擎与 60FPS 主循环已完成 ✅**（分支 `cloud`，三方已合流） |
 | **M2：完整战斗与多态扩展** | 血量/三局两胜、2P 同屏、3 种多态道具、双阶段 `.txt` 地图 | **成员 B 地图/对局/道具调度与成员 A 多态道具/血量均已完成 ✅** |
 | **M3：人机 AI 与视听质感** | 3 档 `AiStrategy`、菜单/结算/排行榜 UI、合成音效、战绩读写 | **成员 B（AI）与成员 C（UI/存储）均已完成 ✅**（机房无扬声器跳过音效） |
-| **M4：联调验收与答辩交付** | 压力测试、全仓库规范审计、JAR 打包、课设报告与答辩演示 | 待开始 |
+| **M4：联调验收与答辩交付** | 压力测试、全仓库规范审计、JAR 打包、课设报告与答辩演示 | **系统总装、三方联调、全量门禁与可执行 JAR 打包已完成 ✅**（分支 `cloud`） |
 
 ---
 
@@ -151,8 +151,9 @@
 ---
 
 ## 四、最近一次验证记录
-- **编译命令**：`.\scripts\build.ps1`（JDK 17，UTF-8）与 `javac -encoding UTF-8 -Xdoclint:all/private`（成员 A/B 全包及测试零告警）
-- **编译结果**：三方合流全量主源码与 4 个测试源码文件全部编译通过，退出码 `0`，零错误零警告。
+- **编译命令**：`.\scripts\build.ps1`（JDK 17，UTF-8）与 `javac -encoding UTF-8 -Xdoclint:all/private`（成员 A/B 与总装全包零告警）
+- **编译结果**：95 个主源码文件 + 4 个测试源码文件全部编译通过，退出码 `0`，零错误零警告。
+- **打包命令**：`.\scripts\package.ps1` 成功生成可执行 JAR `out/tactical-tank-arena.jar`（内置 4 张 `/maps/*.txt` 兜底地图，无重复条目）。
 - **测试命令**：`java -ea -cp "out/main;out/test" com.tankarena.TestRunner`
 - **测试结果**：`EngineTests`、`AiMapTests`、`UiStorageTests` 全部断言通过，退出码 `0`。
 - **离屏预览导出**：`java "-Djava.awt.headless=true" -cp out/main com.tankarena.ui.demo.UiScreensPreviewExporter <output-dir>` 成功导出 7 张 `960×648` PNG 验收图（含主菜单彩蛋与全部新增界面）。

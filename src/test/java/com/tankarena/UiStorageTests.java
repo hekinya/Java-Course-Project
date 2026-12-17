@@ -6,13 +6,20 @@ import com.tankarena.config.GameMode;
 import com.tankarena.config.GameState;
 import com.tankarena.config.PowerUpType;
 import com.tankarena.config.Team;
+import com.tankarena.controller.InputState;
 import com.tankarena.event.GameEvent;
 import com.tankarena.event.GameEventBus;
 import com.tankarena.event.GameEventType;
+import com.tankarena.map.ArenaMap;
+import com.tankarena.map.TextMapLoader;
+import com.tankarena.match.MatchRule;
 import com.tankarena.math.RectBounds;
 import com.tankarena.math.Vector2D;
 import com.tankarena.storage.FileScoreRepository;
 import com.tankarena.storage.ScoreRecord;
+import com.tankarena.storage.ScoreRepository;
+import com.tankarena.ui.ArenaCanvas;
+import com.tankarena.ui.KeyboardInputBridge;
 import com.tankarena.ui.leaderboard.LeaderboardPanel;
 import com.tankarena.ui.manual.ControlsManualPanel;
 import com.tankarena.ui.menu.MenuAction;
@@ -77,6 +84,7 @@ public final class UiStorageTests {
         testFileScoreRepository();
         testOverlaysRenderingAndHitTest();
         testNewPanelsRenderingAndState();
+        testKeyboardBridgeAndArenaCanvasIntegration();
         System.out.println("[PASS] UiStorageTests 全部断言通过");
     }
 
@@ -526,6 +534,88 @@ public final class UiStorageTests {
             setupGraphics.dispose();
         }
         assert hasColorVariation(setupImg) : "战前部署离屏场景应包含丰富像素";
+    }
+
+    /**
+     * 端到端集成测试：验证 {@link KeyboardInputBridge} 双人键位映射与 {@link ArenaCanvas} 实战模拟和离屏渲染。
+     */
+    private static void testKeyboardBridgeAndArenaCanvasIntegration() {
+        KeyboardInputBridge bridge = new KeyboardInputBridge();
+        bridge.handleKeyCode(KeyEvent.VK_W, KeyEvent.KEY_LOCATION_STANDARD, true);
+        bridge.handleKeyCode(KeyEvent.VK_D, KeyEvent.KEY_LOCATION_STANDARD, true);
+        bridge.handleKeyCode(KeyEvent.VK_J, KeyEvent.KEY_LOCATION_STANDARD, true);
+        InputState p1 = bridge.buildPlayerOneInput();
+        assert p1.isUp() && p1.isRight() && p1.isFiring() : "玩家一 W+D+J 应正确映射";
+
+        bridge.handleKeyCode(KeyEvent.VK_UP, KeyEvent.KEY_LOCATION_STANDARD, true);
+        bridge.handleKeyCode(KeyEvent.VK_ENTER, KeyEvent.KEY_LOCATION_STANDARD, true);
+        bridge.handleKeyCode(KeyEvent.VK_SHIFT, KeyEvent.KEY_LOCATION_RIGHT, true);
+        bridge.handleKeyCode(KeyEvent.VK_ENTER, KeyEvent.KEY_LOCATION_STANDARD, false);
+        InputState p2 = bridge.buildPlayerTwoInput();
+        assert p2.isUp() && p2.isFiring() : "玩家二松开 Enter 但按住右 Shift 时应保持开火状态";
+
+        bridge.clearAll();
+        assert !bridge.buildPlayerOneInput().isFiring() && !bridge.buildPlayerTwoInput().isFiring()
+                : "clearAll 应清空双人全部按键状态";
+
+        ScoreRepository memoryRepo = new ScoreRepository() {
+            @Override
+            public void save(ScoreRecord record) {
+            }
+
+            @Override
+            public List<ScoreRecord> findAll() {
+                return List.of();
+            }
+
+            @Override
+            public List<ScoreRecord> findTopRecords(int limit) {
+                return List.of();
+            }
+
+            @Override
+            public void clear() {
+            }
+        };
+
+        ArenaCanvas canvas = new ArenaCanvas(memoryRepo, new ArenaCanvas.ArenaNavigationListener() {
+            @Override
+            public void onReturnToMenu() {
+            }
+
+            @Override
+            public void onOpenControlsFromPause() {
+            }
+
+            @Override
+            public void onOpenLeaderboard() {
+            }
+        });
+        ArenaMap map = new TextMapLoader().loadOrDefault("01_crossfire");
+        canvas.startMatch(MatchRule.oneVsOne(AiDifficulty.NORMAL), map);
+        try {
+            assert canvas.getCurrentState() == GameState.PLAYING : "开局后画布应进入 PLAYING 状态";
+            canvas.getInputBridge().handleKeyCode(KeyEvent.VK_J, KeyEvent.KEY_LOCATION_STANDARD, true);
+            for (int frame = 0; frame < 5; frame++) {
+                canvas.stepSimulation(GameConfig.FIXED_TIME_STEP);
+            }
+            ArenaRenderSnapshot snapshot = canvas.buildRenderSnapshot();
+            assert snapshot.tanks().size() == 2 : "1v1 模式战场应包含 2 辆坦克";
+            assert !snapshot.bullets().isEmpty() : "按住开火推进多帧后应产生飞行中的炮弹";
+
+            BufferedImage frameImg = new BufferedImage(
+                    GameConfig.WINDOW_WIDTH, GameConfig.WINDOW_HEIGHT, BufferedImage.TYPE_INT_RGB
+            );
+            Graphics2D g2d = frameImg.createGraphics();
+            try {
+                canvas.renderScene(g2d);
+            } finally {
+                g2d.dispose();
+            }
+            assert hasColorVariation(frameImg) : "ArenaCanvas 离屏渲染应产生完整战场画面";
+        } finally {
+            canvas.stopMatch();
+        }
     }
 
     /**

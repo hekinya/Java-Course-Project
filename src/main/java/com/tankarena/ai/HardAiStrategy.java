@@ -6,6 +6,7 @@ import com.tankarena.controller.ControlCommand;
 import com.tankarena.engine.GameWorld;
 import com.tankarena.map.ArenaMap;
 import com.tankarena.math.Vector2D;
+import com.tankarena.model.PowerUp;
 import com.tankarena.model.Tank;
 
 import java.util.HashMap;
@@ -113,7 +114,7 @@ public final class HardAiStrategy implements AiStrategy {
 
         Vector2D selfPos = self.getPosition();
         Vector2D enemyPos = enemyOpt.get().getPosition();
-        Vector2D moveTarget = selectTacticalMoveTarget(selfPos, enemyPos);
+        Vector2D moveTarget = selectTacticalMoveTarget(selfPos, enemyPos, world);
         Direction moveDirection = AiTactics.choosePathDirection(map, selfPos, moveTarget, WALL_PROBE_DISTANCE);
 
         // 优先尝试满足炮弹半径净空的直线精准射击。
@@ -173,15 +174,34 @@ public final class HardAiStrategy implements AiStrategy {
     }
 
     /**
-     * 在追击敌方与巡查未冷却的附近补给点之间选择本帧移动目标。
-     * 一旦到达锁定补给点，即对整个邻近补给点群施加访问冷却并切回追击敌方，
-     * 防止在相邻 {@code P} 点间永久往返并长期占用道具刷新安全净距。
+     * 在争夺场上真实存活道具、追击敌方与巡查未冷却的附近补给点之间选择本帧移动目标。
+     * 优先争夺 {@code world.getPowerUps()} 中处于感知半径内的真实存活道具；
+     * 若当前无近距真实道具，则回退至带邻近点群冷却的静态 {@code P} 补给点巡查或追击敌方。
      *
      * @param selfPos 自身坐标
      * @param enemyPos 敌方坐标
+     * @param world 当前战场世界容器
      * @return 选定的战术移动目标坐标
      */
-    private Vector2D selectTacticalMoveTarget(Vector2D selfPos, Vector2D enemyPos) {
+    private Vector2D selectTacticalMoveTarget(Vector2D selfPos, Vector2D enemyPos, GameWorld world) {
+        double enemyDistance = selfPos.distanceTo(enemyPos);
+        Vector2D nearestRealPowerUp = null;
+        double bestRealDist = POWER_UP_CONTEST_RADIUS;
+        for (PowerUp powerUp : world.getPowerUps()) {
+            if (powerUp == null || !powerUp.isActive()) {
+                continue;
+            }
+            double dist = selfPos.distanceTo(powerUp.getPosition());
+            if (dist < bestRealDist && dist < enemyDistance) {
+                bestRealDist = dist;
+                nearestRealPowerUp = powerUp.getPosition();
+            }
+        }
+        if (nearestRealPowerUp != null) {
+            lockedSupplyTarget = null;
+            return nearestRealPowerUp;
+        }
+
         List<Vector2D> powerUpSpawns = map.getPowerUpSpawns();
         if (powerUpSpawns.isEmpty()) {
             return enemyPos;
@@ -205,7 +225,6 @@ public final class HardAiStrategy implements AiStrategy {
             }
         }
 
-        double enemyDistance = selfPos.distanceTo(enemyPos);
         Vector2D nearestAvailable = null;
         double bestSupplyDist = POWER_UP_CONTEST_RADIUS;
         for (Vector2D spawn : powerUpSpawns) {
