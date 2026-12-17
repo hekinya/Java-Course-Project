@@ -28,8 +28,8 @@ public final class GameLoop {
     /** 每帧逻辑更新后的渲染回调（可为空操作）。 */
     private final Runnable renderCallback;
 
-    /** 尚未消费的剩余累积时间（秒）。 */
-    private double accumulatorSeconds;
+    /** 尚未消费的剩余累积时间（秒），声明为 {@code volatile} 保障跨线程可见性。 */
+    private volatile double accumulatorSeconds;
 
     /** 是否待在下次推进时清零累积器（无锁跨线程安全重置标志）。 */
     private volatile boolean resetAccumulatorPending;
@@ -78,7 +78,7 @@ public final class GameLoop {
 
     /**
      * 将经过的真实时间注入时间累积器，按固定步长消费物理更新并触发一次渲染回调。
-     * 当处于暂停状态时不累积时间且不执行更新，直接返回 {@code 0}。
+     * 当处于暂停状态时不累积时间且不执行物理更新，但仍执行一次渲染回调以维持暂停浮层动画，返回 {@code 0}。
      *
      * @param elapsedSeconds 本次流逝时间（秒），必须为非负有限数值
      * @return 本次实际执行的固定物理步数
@@ -89,6 +89,7 @@ public final class GameLoop {
             throw new IllegalArgumentException("流逝时间必须为非负有限数值");
         }
         if (paused) {
+            renderCallback.run();
             return 0;
         }
         if (resetAccumulatorPending) {
@@ -119,6 +120,7 @@ public final class GameLoop {
         }
         running = true;
         accumulatorSeconds = 0.0;
+        resetAccumulatorPending = true;
         loopThread = new Thread(this::runLoop, "tank-arena-game-loop");
         loopThread.setDaemon(true);
         loopThread.start();

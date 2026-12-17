@@ -59,6 +59,7 @@ public final class EngineTests {
         testBulletRicochetMaxBouncesLifetimeAndAntiTunneling();
         testPhysicsCombatSelfDamageAndEventOrdering();
         testGameLoopAccumulatorPauseAndClamp();
+        testEdgeCasesCornerBounceEntryHitTripleMuzzleAndPauseRender();
         System.out.println("[PASS] EngineTests 全部断言通过");
     }
 
@@ -539,5 +540,84 @@ public final class EngineTests {
         assert loop.isRunning() : "start() 后主循环应处于运行状态";
         loop.stop();
         assert !loop.isRunning() : "stop() 后主循环应已安全停止";
+    }
+
+    /**
+     * 回归验证内直角双墙反弹、精确圆周入射命中点、三连发居中炮口事件、玩家控制器非有限步长拦截与暂停渲染回调。
+     */
+    private static void testEdgeCasesCornerBounceEntryHitTripleMuzzleAndPauseRender() {
+        PhysicsEngine engine = new PhysicsEngine();
+
+        // 1. 内直角双墙交汇反弹：顶墙 y in [0,40] 与右墙 x in [300,340] 组成内直角，45 度斜射应双轴反向且不穿墙。
+        GameWorld cornerWorld = new GameWorld();
+        cornerWorld.addWall(new Wall("corner-top", new RectBounds(0.0, 0.0, 960.0, 40.0)));
+        cornerWorld.addWall(new Wall("corner-right", new RectBounds(300.0, 40.0, 40.0, 560.0)));
+        Bullet cornerBullet = new Bullet(
+                "b-corner", "p1", Team.BLUE, Vector2D.of(245.0, 95.0), Vector2D.of(300.0, -300.0)
+        );
+        cornerWorld.addBullet(cornerBullet);
+        for (int frame = 0; frame < 15; frame++) {
+            engine.step(cornerWorld, GameConfig.FIXED_TIME_STEP);
+            assert cornerBullet.getPosition().getX() <= 300.0 - GameConfig.BULLET_RADIUS + 0.05
+                    && cornerBullet.getPosition().getY() >= 40.0 + GameConfig.BULLET_RADIUS - 0.05
+                    : "内直角反弹炮弹绝不能穿透任一墙体，当前位置=" + cornerBullet.getPosition();
+        }
+        assert cornerBullet.getVelocity().getX() < 0.0 && cornerBullet.getVelocity().getY() > 0.0
+                : "内直角双墙反射后应同时反转 vx 与 vy";
+
+        // 2. 精确圆周入射命中点与近端优先次序：tankNear(260,200) 在前，tankFar(305,200) 在后，入射点应落在 x≈240。
+        GameWorld entryWorld = new GameWorld();
+        Tank tankNear = new Tank("red-near", Team.RED, Vector2D.of(260.0, 200.0));
+        Tank tankFar = new Tank("red-far", Team.RED, Vector2D.of(305.0, 200.0));
+        entryWorld.addTank(tankNear);
+        entryWorld.addTank(tankFar);
+        List<GameEvent> hitEvents = new ArrayList<>();
+        entryWorld.getEventBus().subscribe(GameEventType.TANK_HIT, hitEvents::add);
+        entryWorld.addBullet(new Bullet(
+                "b-entry", "blue-1", Team.BLUE, Vector2D.of(200.0, 200.0), Vector2D.of(GameConfig.BULLET_SPEED, 0.0)
+        ));
+        for (int frame = 0; frame < 15; frame++) {
+            engine.step(entryWorld, GameConfig.FIXED_TIME_STEP);
+        }
+        assert tankNear.getHealth() == GameConfig.TANK_DEFAULT_HEALTH - 1
+                && tankFar.getHealth() == GameConfig.TANK_DEFAULT_HEALTH
+                : "炮弹应先命中近端坦克而不伤及后方坦克";
+        assert hitEvents.size() == 1 : "应精确触发 1 次 TANK_HIT 事件";
+        double expectedEntryX = 260.0 - GameConfig.TANK_RADIUS - GameConfig.BULLET_RADIUS;
+        assert Math.abs(hitEvents.get(0).getPosition().getX() - expectedEntryX) <= 1.5
+                : "精确入射点 X 应接近 " + expectedEntryX + "，实际为 " + hitEvents.get(0).getPosition().getX();
+
+        // 3. 三连发开火事件炮口坐标应取居中 0° 主炮弹（Y ≈ 200.0）。
+        GameWorld muzzleWorld = new GameWorld();
+        PlayerController fireController = new PlayerController(new InputState(false, false, false, false, true));
+        Tank tripleTank = new Tank("blue-triple", Team.BLUE, Vector2D.of(200.0, 200.0), fireController);
+        tripleTank.setTurretAngle(0.0);
+        tripleTank.addTripleShotAmmo(1);
+        muzzleWorld.addTank(tripleTank);
+        List<GameEvent> firedEvents = new ArrayList<>();
+        muzzleWorld.getEventBus().subscribe(GameEventType.BULLET_FIRED, firedEvents::add);
+        engine.step(muzzleWorld, GameConfig.FIXED_TIME_STEP);
+        assert firedEvents.size() == 1 && Math.abs(firedEvents.get(0).getPosition().getY() - 200.0) <= 0.05
+                : "三连发 BULLET_FIRED 炮口坐标应居中对齐炮管方向，实际 Y=" + firedEvents.get(0).getPosition().getY();
+
+        // 4. PlayerController.decide 应拦截 NaN 与 Infinity 时间步长。
+        for (double invalid : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            boolean caught = false;
+            try {
+                fireController.decide(tripleTank, muzzleWorld, invalid);
+            } catch (IllegalArgumentException expected) {
+                caught = true;
+            }
+            assert caught : "PlayerController.decide 应拦截非有限步长: " + invalid;
+        }
+
+        // 5. GameLoop 暂停时推进时间应返回 0 物理步但仍执行渲染回调以维持暂停浮层动画。
+        AtomicInteger pausedUpdates = new AtomicInteger(0);
+        AtomicInteger pausedRenders = new AtomicInteger(0);
+        GameLoop pausedLoop = new GameLoop(dt -> pausedUpdates.incrementAndGet(), pausedRenders::incrementAndGet);
+        pausedLoop.pause();
+        int stepsWhilePaused = pausedLoop.advance(GameConfig.FIXED_TIME_STEP);
+        assert stepsWhilePaused == 0 && pausedUpdates.get() == 0 && pausedRenders.get() == 1
+                : "暂停期间应返回 0 物理步且持续触发渲染回调";
     }
 }

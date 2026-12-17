@@ -267,92 +267,83 @@ public final class CollisionResolver {
         double subDt = deltaSeconds / subSteps;
 
         for (int step = 0; step < subSteps && bullet.isActive(); step++) {
-            double x0 = bullet.getPosition().getX();
-            double y0 = bullet.getPosition().getY();
-            double vx = bullet.getVelocity().getX();
-            double vy = bullet.getVelocity().getY();
-            double x1 = x0 + vx * subDt;
-            double y1 = y0 + vy * subDt;
+            double remainingDt = subDt;
+            int reflections = 0;
+            // 单子步内允许最多 2 次连续反射，确保内直角墙角（双墙交汇）在同一步内完整折返而不丢失余量。
+            while (remainingDt > 1e-9 && reflections < 2 && bullet.isActive()) {
+                double x0 = bullet.getPosition().getX();
+                double y0 = bullet.getPosition().getY();
+                double vx = bullet.getVelocity().getX();
+                double vy = bullet.getVelocity().getY();
+                double x1 = x0 + vx * remainingDt;
+                double y1 = y0 + vy * remainingDt;
 
-            boolean hitWallOrBorder = intersectsAnyWall(walls, x1, y1, bullet.getRadius())
-                    || isOutsideArena(x1, y1, bullet.getRadius());
+                boolean hitWallOrBorder = intersectsAnyWall(walls, x1, y1, bullet.getRadius())
+                        || isOutsideArena(x1, y1, bullet.getRadius());
 
-            if (!hitWallOrBorder) {
-                TankHitResult tankHit = findClosestTankHitOnSegment(
-                        bullet, x0, y0, x1, y1, tanks, selfDamageEnabled
+                if (!hitWallOrBorder) {
+                    TankHitResult tankHit = findClosestTankHitOnSegment(
+                            bullet, x0, y0, x1, y1, tanks, selfDamageEnabled
+                    );
+                    if (tankHit != null) {
+                        bullet.setPosition(tankHit.hitPoint);
+                        bullet.recordTrailPoint(tankHit.hitPoint);
+                        bullet.destroy();
+                        return new BulletStepOutcome(bouncePoints, tankHit.tank, tankHit.hitPoint);
+                    }
+                    bullet.setPosition(Vector2D.of(x1, y1));
+                    break;
+                }
+
+                // 二分求精首次接触墙面/边界的精确比例，误差小于 0.001 像素。
+                double tLow = 0.0;
+                double tHigh = 1.0;
+                for (int iter = 0; iter < CONTACT_BINARY_SEARCH_STEPS; iter++) {
+                    double mid = 0.5 * (tLow + tHigh);
+                    double mx = x0 + (x1 - x0) * mid;
+                    double my = y0 + (y1 - y0) * mid;
+                    if (intersectsAnyWall(walls, mx, my, bullet.getRadius())
+                            || isOutsideArena(mx, my, bullet.getRadius())) {
+                        tHigh = mid;
+                    } else {
+                        tLow = mid;
+                    }
+                }
+
+                double contactX = x0 + (x1 - x0) * tLow;
+                double contactY = y0 + (y1 - y0) * tLow;
+                double probeX = x0 + (x1 - x0) * tHigh;
+                double probeY = y0 + (y1 - y0) * tHigh;
+
+                // 检查在抵达墙面之前的入射段上是否已先命中坦克。
+                TankHitResult preBounceHit = findClosestTankHitOnSegment(
+                        bullet, x0, y0, contactX, contactY, tanks, selfDamageEnabled
                 );
-                if (tankHit != null) {
-                    bullet.setPosition(tankHit.hitPoint);
-                    bullet.recordTrailPoint(tankHit.hitPoint);
+                if (preBounceHit != null) {
+                    bullet.setPosition(preBounceHit.hitPoint);
+                    bullet.recordTrailPoint(preBounceHit.hitPoint);
                     bullet.destroy();
-                    return new BulletStepOutcome(bouncePoints, tankHit.tank, tankHit.hitPoint);
+                    return new BulletStepOutcome(bouncePoints, preBounceHit.tank, preBounceHit.hitPoint);
                 }
-                bullet.setPosition(Vector2D.of(x1, y1));
-                continue;
-            }
 
-            // 二分求精首次接触墙面/边界的精确比例，误差小于 0.001 像素。
-            double tLow = 0.0;
-            double tHigh = 1.0;
-            for (int iter = 0; iter < CONTACT_BINARY_SEARCH_STEPS; iter++) {
-                double mid = 0.5 * (tLow + tHigh);
-                double mx = x0 + (x1 - x0) * mid;
-                double my = y0 + (y1 - y0) * mid;
-                if (intersectsAnyWall(walls, mx, my, bullet.getRadius())
-                        || isOutsideArena(mx, my, bullet.getRadius())) {
-                    tHigh = mid;
-                } else {
-                    tLow = mid;
+                Vector2D contactPoint = Vector2D.of(contactX, contactY);
+                bullet.setPosition(contactPoint);
+
+                int axis = resolveCollisionAxis(walls, contactX, contactY, probeX, probeY, bullet.getRadius());
+                boolean survivedBounce = switch (axis) {
+                    case 1 -> bullet.bounceX();
+                    case 2 -> bullet.bounceY();
+                    default -> bullet.bounceCorner();
+                };
+
+                if (!survivedBounce) {
+                    return new BulletStepOutcome(bouncePoints, null, null);
                 }
-            }
+                bouncePoints.add(contactPoint);
 
-            double contactX = x0 + (x1 - x0) * tLow;
-            double contactY = y0 + (y1 - y0) * tLow;
-            double probeX = x0 + (x1 - x0) * tHigh;
-            double probeY = y0 + (y1 - y0) * tHigh;
-
-            // 检查在抵达墙面之前的入射段上是否已先命中坦克。
-            TankHitResult preBounceHit = findClosestTankHitOnSegment(
-                    bullet, x0, y0, contactX, contactY, tanks, selfDamageEnabled
-            );
-            if (preBounceHit != null) {
-                bullet.setPosition(preBounceHit.hitPoint);
-                bullet.recordTrailPoint(preBounceHit.hitPoint);
-                bullet.destroy();
-                return new BulletStepOutcome(bouncePoints, preBounceHit.tank, preBounceHit.hitPoint);
-            }
-
-            Vector2D contactPoint = Vector2D.of(contactX, contactY);
-            bullet.setPosition(contactPoint);
-
-            int axis = resolveCollisionAxis(walls, contactX, contactY, probeX, probeY, bullet.getRadius());
-            boolean survivedBounce = switch (axis) {
-                case 1 -> bullet.bounceX();
-                case 2 -> bullet.bounceY();
-                default -> bullet.bounceCorner();
-            };
-
-            if (!survivedBounce) {
-                return new BulletStepOutcome(bouncePoints, null, null);
-            }
-            bouncePoints.add(contactPoint);
-
-            // 保留本子步的剩余时间，从精确接触点沿反射速度继续推进。
-            double remainingDt = subDt * (1.0 - tLow);
-            double afterX = contactX + bullet.getVelocity().getX() * remainingDt;
-            double afterY = contactY + bullet.getVelocity().getY() * remainingDt;
-            if (!intersectsAnyWall(walls, afterX, afterY, bullet.getRadius())
-                    && !isOutsideArena(afterX, afterY, bullet.getRadius())) {
-                TankHitResult postBounceHit = findClosestTankHitOnSegment(
-                        bullet, contactX, contactY, afterX, afterY, tanks, selfDamageEnabled
-                );
-                if (postBounceHit != null) {
-                    bullet.setPosition(postBounceHit.hitPoint);
-                    bullet.recordTrailPoint(postBounceHit.hitPoint);
-                    bullet.destroy();
-                    return new BulletStepOutcome(bouncePoints, postBounceHit.tank, postBounceHit.hitPoint);
-                }
-                bullet.setPosition(Vector2D.of(afterX, afterY));
+                // 保留本子步剩余时间继续沿反射速度推进，处理内直角二次反射或反射后命中。
+                remainingDt *= (1.0 - tLow);
+                reflections++;
             }
         }
 
@@ -367,7 +358,8 @@ public final class CollisionResolver {
     }
 
     /**
-     * 沿单段位移扫掠检测命中的最近有效坦克，按 {@code TANK_RADIUS + BULLET_RADIUS} 判定碰撞。
+     * 沿单段位移求解炮弹最先进入目标坦克碰撞圆（{@code TANK_RADIUS + BULLET_RADIUS}）的精确入射点，
+     * 避免最近点投影误差导致多坦克命中次序偏移或受击特效落在坦克中心。
      *
      * @param bullet 当前炮弹
      * @param x0 线段起点横坐标
@@ -376,7 +368,7 @@ public final class CollisionResolver {
      * @param y1 线段终点纵坐标
      * @param tanks 战场坦克列表
      * @param selfDamageEnabled 是否开启跳弹自伤开关
-     * @return 最先命中的坦克与精确命中点，未命中返回 {@code null}
+     * @return 最先命中的坦克与精确入射点，未命中返回 {@code null}
      */
     private static TankHitResult findClosestTankHitOnSegment(
             Bullet bullet,
@@ -394,33 +386,40 @@ public final class CollisionResolver {
 
         double segX = x1 - x0;
         double segY = y1 - y0;
-        double segLenSq = segX * segX + segY * segY;
+        double a = segX * segX + segY * segY;
 
         for (Tank tank : tanks) {
             if (tank == null || !tank.isActive() || !canBulletDamageTank(bullet, tank, selfDamageEnabled)) {
                 continue;
             }
             double hitRadius = tank.getRadius() + bullet.getRadius();
-            double tx = tank.getPosition().getX();
-            double ty = tank.getPosition().getY();
+            double fx = x0 - tank.getPosition().getX();
+            double fy = y0 - tank.getPosition().getY();
+            double c = fx * fx + fy * fy - hitRadius * hitRadius;
 
-            double t;
-            if (segLenSq <= 1e-12) {
-                t = 0.0;
+            double tEntry;
+            if (c <= 0.0) {
+                // 线段起点已位于碰撞圆内或圆周上，立即于 t = 0 命中。
+                tEntry = 0.0;
+            } else if (a <= 1e-12) {
+                continue;
             } else {
-                t = ((tx - x0) * segX + (ty - y0) * segY) / segLenSq;
-                t = Math.max(0.0, Math.min(1.0, t));
+                double b = 2.0 * (fx * segX + fy * segY);
+                double disc = b * b - 4.0 * a * c;
+                if (disc < 0.0) {
+                    continue;
+                }
+                tEntry = (-b - Math.sqrt(disc)) / (2.0 * a);
+                if (tEntry < 0.0 || tEntry > 1.0) {
+                    continue;
+                }
             }
 
-            double closestX = x0 + segX * t;
-            double closestY = y0 + segY * t;
-            double dx = tx - closestX;
-            double dy = ty - closestY;
-            if (dx * dx + dy * dy <= hitRadius * hitRadius && t < bestT) {
-                bestT = t;
+            if (tEntry < bestT) {
+                bestT = tEntry;
                 bestTank = tank;
-                bestHitX = closestX;
-                bestHitY = closestY;
+                bestHitX = x0 + segX * tEntry;
+                bestHitY = y0 + segY * tEntry;
             }
         }
 
@@ -447,7 +446,8 @@ public final class CollisionResolver {
     }
 
     /**
-     * 判定接触点处的碰撞法线轴向：{@code 1} 为竖直面（翻转 vx），{@code 2} 为水平面（翻转 vy），{@code 3} 为墙角（双轴翻转）。
+     * 汇总探针点处所有相交战场边界与活动墙体的法线轴向：{@code 1} 为竖直面（翻转 vx），
+     * {@code 2} 为水平面（翻转 vy），{@code 3} 为双轴墙角（同时翻转 vx 与 vy）。
      *
      * @param walls 墙体列表
      * @param contactX 接触前圆心横坐标
@@ -465,19 +465,10 @@ public final class CollisionResolver {
             double probeY,
             double radius
     ) {
-        // 先检查是否撞击逻辑战场外边界（防止无外圈墙的自定义测试场景炮弹飞出界外）。
-        boolean hitHorizontalBorder = probeX - radius < 0.0 || probeX + radius > GameConfig.ARENA_WIDTH;
-        boolean hitVerticalBorder = probeY - radius < 0.0 || probeY + radius > GameConfig.ARENA_HEIGHT;
-        if (hitHorizontalBorder && hitVerticalBorder) {
-            return 3;
-        }
-        if (hitHorizontalBorder) {
-            return 1;
-        }
-        if (hitVerticalBorder) {
-            return 2;
-        }
+        boolean hitX = probeX - radius < 0.0 || probeX + radius > GameConfig.ARENA_WIDTH;
+        boolean hitY = probeY - radius < 0.0 || probeY + radius > GameConfig.ARENA_HEIGHT;
 
+        double radiusSquared = radius * radius;
         double bestDistSq = Double.POSITIVE_INFINITY;
         double bestAbsNx = 0.0;
         double bestAbsNy = 0.0;
@@ -493,19 +484,40 @@ public final class CollisionResolver {
             double pdy = probeY - closestProbeY;
             double distSq = pdx * pdx + pdy * pdy;
 
+            double closestContactX = Math.max(bounds.getMinX(), Math.min(contactX, bounds.getMaxX()));
+            double closestContactY = Math.max(bounds.getMinY(), Math.min(contactY, bounds.getMaxY()));
+            double absNx = Math.abs(contactX - closestContactX);
+            double absNy = Math.abs(contactY - closestContactY);
+            if (absNx <= 1e-9 && absNy <= 1e-9) {
+                absNx = Math.abs(probeX - contactX);
+                absNy = Math.abs(probeY - contactY);
+            }
+
             if (distSq < bestDistSq) {
                 bestDistSq = distSq;
-                double closestContactX = Math.max(bounds.getMinX(), Math.min(contactX, bounds.getMaxX()));
-                double closestContactY = Math.max(bounds.getMinY(), Math.min(contactY, bounds.getMaxY()));
-                bestAbsNx = Math.abs(contactX - closestContactX);
-                bestAbsNy = Math.abs(contactY - closestContactY);
+                bestAbsNx = absNx;
+                bestAbsNy = absNy;
+            }
+            // 累加所有与探针圆相交的墙体法线轴，避免内直角双墙交汇时漏判第二堵墙。
+            if (distSq <= radiusSquared) {
+                if (Math.abs(absNx - absNy) <= CORNER_EPSILON) {
+                    hitX = true;
+                    hitY = true;
+                } else if (absNx > absNy) {
+                    hitX = true;
+                } else {
+                    hitY = true;
+                }
             }
         }
 
-        if (Math.abs(bestAbsNx - bestAbsNy) <= CORNER_EPSILON) {
-            return 3;
+        if (!hitX && !hitY) {
+            if (Math.abs(bestAbsNx - bestAbsNy) <= CORNER_EPSILON) {
+                return 3;
+            }
+            return bestAbsNx > bestAbsNy ? 1 : 2;
         }
-        return bestAbsNx > bestAbsNy ? 1 : 2;
+        return (hitX && hitY) ? 3 : (hitX ? 1 : 2);
     }
 
     /**

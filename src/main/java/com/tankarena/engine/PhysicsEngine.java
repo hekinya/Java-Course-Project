@@ -111,7 +111,8 @@ public final class PhysicsEngine {
                         }
                         world.addBullet(bullet);
                     }
-                    Vector2D muzzlePos = firedBullets.get(0).getPosition();
+                    // 三连发时取居中主炮弹（0° 方向）作为炮口闪光位置，单发时同样为索引 0。
+                    Vector2D muzzlePos = firedBullets.get(firedBullets.size() / 2).getPosition();
                     eventBus.publish(GameEvent.bulletFired(muzzlePos, tank.getTeam(), tank.getId()));
                 }
             }

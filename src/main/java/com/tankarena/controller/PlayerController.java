@@ -65,17 +65,17 @@ public final class PlayerController implements TankController {
      *
      * @param self 当前被控制的玩家坦克，不能为空
      * @param world 当前战场世界容器，不能为空
-     * @param deltaSeconds 本帧固定时间步长（秒），不能为负数
+     * @param deltaSeconds 本帧固定时间步长（秒），必须为非负有限数值
      * @return 对应的移动与开火控制指令
      * @throws NullPointerException 如果坦克或战场世界为 {@code null}
-     * @throws IllegalArgumentException 如果时间步长小于零
+     * @throws IllegalArgumentException 如果时间步长为负数、{@code NaN} 或无穷大
      */
     @Override
     public ControlCommand decide(Tank self, GameWorld world, double deltaSeconds) {
         Objects.requireNonNull(self, "被控制的坦克不能为空");
         Objects.requireNonNull(world, "战场世界不能为空");
-        if (deltaSeconds < 0.0) {
-            throw new IllegalArgumentException("时间步长不能为负数");
+        if (!Double.isFinite(deltaSeconds) || deltaSeconds < 0.0) {
+            throw new IllegalArgumentException("时间步长必须为非负有限数值");
         }
 
         // 读取一次不可变快照，确保单帧内移动方向与开火状态来自同一份输入。
