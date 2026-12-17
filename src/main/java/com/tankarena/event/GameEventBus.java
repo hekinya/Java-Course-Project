@@ -29,7 +29,9 @@ public final class GameEventBus {
 
     /**
      * 注册一个接收所有类型事件的全局监听器。
-     * 若同一监听器已注册，则忽略重复订阅。
+     * 若同一监听器已在全局列表中注册，则忽略重复订阅；
+     * 注意全局订阅列表与定向订阅列表相互独立，不会跨列表去重——若同一监听器同时订阅了全局和某具体类型，
+     * 发布该类型事件时会被分别通知两次。
      *
      * @param listener 待注册的监听器，不能为空
      * @throws NullPointerException 如果监听器为 {@code null}
@@ -43,7 +45,9 @@ public final class GameEventBus {
 
     /**
      * 注册一个仅接收指定事件类型的定向监听器。
-     * 若同一监听器已订阅该类型，则忽略重复订阅。
+     * 若同一监听器已订阅该类型，则忽略重复订阅；
+     * 注意定向订阅列表与全局订阅列表相互独立，不会跨列表去重——若同一监听器同时订阅了全局和该类型，
+     * 发布该类型事件时会被分别通知两次。
      *
      * @param type 要监听的事件类型，不能为空
      * @param listener 待注册的监听器，不能为空
@@ -92,7 +96,8 @@ public final class GameEventBus {
 
     /**
      * 同步发布一条领域事件，依次通知订阅了该类型的定向监听器与全部全局监听器。
-     * 遍历前先复制快照，避免监听器在回调期间动态订阅或取消订阅引发 {@code ConcurrentModificationException}。
+     * 遍历前先复制快照，避免监听器在回调期间动态订阅或取消订阅引发 {@code ConcurrentModificationException}；
+     * 单个监听器回调抛出运行时异常时会被隔离并记录错误，不会中断其余监听器执行或导致主循环崩溃。
      *
      * @param event 待发布的领域事件，不能为空
      * @throws NullPointerException 如果事件对象为 {@code null}
@@ -105,7 +110,7 @@ public final class GameEventBus {
         if (matchedListeners != null && !matchedListeners.isEmpty()) {
             List<GameEventListener> typedSnapshot = new ArrayList<>(matchedListeners);
             for (GameEventListener listener : typedSnapshot) {
-                listener.onEvent(event);
+                notifyListenerSafely(listener, event);
             }
         }
 
@@ -113,8 +118,23 @@ public final class GameEventBus {
         if (!globalListeners.isEmpty()) {
             List<GameEventListener> globalSnapshot = new ArrayList<>(globalListeners);
             for (GameEventListener listener : globalSnapshot) {
-                listener.onEvent(event);
+                notifyListenerSafely(listener, event);
             }
+        }
+    }
+
+    /**
+     * 安全调用单个监听器回调，隔离其运行时异常以保护其余监听器与主循环稳定运行。
+     *
+     * @param listener 待通知的监听器
+     * @param event 正在分发的领域事件
+     */
+    private void notifyListenerSafely(GameEventListener listener, GameEvent event) {
+        try {
+            listener.onEvent(event);
+        } catch (RuntimeException ex) {
+            System.err.println("[GameEventBus] 监听器处理事件 " + event.getType()
+                    + " 时发生异常，已隔离保护主循环: " + ex.getMessage());
         }
     }
 

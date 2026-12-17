@@ -174,6 +174,17 @@ public final class EngineTests {
 
         bus.unsubscribe(globalListener);
         assert bus.getGlobalListenerCount() == 0 : "取消订阅后全局监听器数量应为 0";
+
+        // 验证单个监听器抛出运行时异常时不会阻断后续监听器接收事件。
+        List<GameEvent> survivorReceived = new ArrayList<>();
+        bus.subscribe(GameEventType.TANK_HIT, event -> {
+            throw new IllegalStateException("模拟音频设备不可用异常");
+        });
+        bus.subscribe(GameEventType.TANK_HIT, survivorReceived::add);
+        GameEvent hitEvent = GameEvent.tankHit(Vector2D.of(100.0, 100.0), Team.RED, "bullet-2", "tank-2");
+        bus.publish(hitEvent);
+        assert survivorReceived.size() == 1 && survivorReceived.get(0).equals(hitEvent)
+                : "前序监听器抛出异常时，后续监听器仍应正常收到事件";
     }
 
     /**
@@ -221,6 +232,28 @@ public final class EngineTests {
         playerController.resetInput();
         ControlCommand idleCommand = strategyView.decide(blueTank, world, GameConfig.FIXED_TIME_STEP);
         assert idleCommand.equals(ControlCommand.IDLE) : "重置输入后应输出空指令";
+
+        // 验证 PlayerController.decide 拦截负数、NaN 与正无穷时间步长。
+        for (double invalidDt : new double[]{-0.01, Double.NaN, Double.POSITIVE_INFINITY}) {
+            boolean caughtInvalidDt = false;
+            try {
+                playerController.decide(blueTank, world, invalidDt);
+            } catch (IllegalArgumentException expected) {
+                caughtInvalidDt = true;
+            }
+            assert caughtInvalidDt : "非法时间步长 " + invalidDt + " 应抛出 IllegalArgumentException";
+        }
+
+        // 验证 Tank.setTurretAngle 拦截 NaN 与无穷大朝向角度。
+        for (double invalidAngle : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            boolean caughtInvalidAngle = false;
+            try {
+                blueTank.setTurretAngle(invalidAngle);
+            } catch (IllegalArgumentException expected) {
+                caughtInvalidAngle = true;
+            }
+            assert caughtInvalidAngle : "非法炮塔角度 " + invalidAngle + " 应抛出 IllegalArgumentException";
+        }
     }
 
     /**

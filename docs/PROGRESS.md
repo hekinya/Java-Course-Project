@@ -9,9 +9,9 @@
 | 阶段 | 目标 | 当前状态 |
 | :--- | :--- | :--- |
 | **M0：工程启航与接口契约** | `config` / `math` / `event` / `controller` 公共契约 + 占位类 + 首批单元测试 | **已完成 ✅** |
-| **M1：最小可玩跳弹原型** | `model` / `engine` / `PlayerController` + 简易战场渲染与跳弹 | **成员 A 实体体系、物理引擎与 60FPS 主循环已完成 ✅**（分支 `cloud`，待联调 `MainFrame`） |
-| **M2：完整战斗与多态扩展** | 血量/三局两胜、2P 同屏、3 种多态道具、双阶段 `.txt` 地图 | 待开始 |
-| **M3：人机 AI 与视听质感** | 3 档 `AiStrategy`、菜单/结算/排行榜 UI、合成音效、战绩读写 | **成员 C 界面与战绩存储已完成 ✅**（分支 `feat/c-ui-audio`，机房无扬声器跳过音效；待联调 `MainFrame`） |
+| **M1：最小可玩跳弹原型** | `model` / `engine` / `PlayerController` + 简易战场渲染与跳弹 | **成员 A 实体体系、物理引擎与 60FPS 主循环已完成 ✅**（分支 `cloud`，三方已合流） |
+| **M2：完整战斗与多态扩展** | 血量/三局两胜、2P 同屏、3 种多态道具、双阶段 `.txt` 地图 | **成员 B 地图/对局/道具调度与成员 A 多态道具/血量均已完成 ✅** |
+| **M3：人机 AI 与视听质感** | 3 档 `AiStrategy`、菜单/结算/排行榜 UI、合成音效、战绩读写 | **成员 B（AI）与成员 C（UI/存储）均已完成 ✅**（机房无扬声器跳过音效） |
 | **M4：联调验收与答辩交付** | 压力测试、全仓库规范审计、JAR 打包、课设报告与答辩演示 | 待开始 |
 
 ---
@@ -110,6 +110,27 @@
 
 ---
 
+## 二之三、成员 B：文本地图、对局状态机与人机 AI（已完成 ✅）
+
+### 1. `com.tankarena.map` & `resources/maps/`（已完成 ✅）
+- [01_crossfire.txt](../resources/maps/01_crossfire.txt)、[02_ricochet_hall.txt](../resources/maps/02_ricochet_hall.txt)、[03_fortress_core.txt](../resources/maps/03_fortress_core.txt)、[04_twin_pillars.txt](../resources/maps/04_twin_pillars.txt) — 4 张标准 `24×15` 纯文本战术地图，与成员 C `MapPreviewItem` 网格布局逐格一致
+- [MapParseException.java](../src/main/java/com/tankarena/map/MapParseException.java) — 自定义受检异常，精准报告缺失、尺寸不符、非法符号、外圈缺口与出生点错误
+- [ArenaMap.java](../src/main/java/com/tankarena/map/ArenaMap.java) — 不可变战场地图领域模型（墙体 AABB、P1/P2/额外 AI 出生点、道具刷新点及无 `P` 点空地回退、网格/像素墙体查询）
+- [MapLoader.java](../src/main/java/com/tankarena/map/MapLoader.java) & [TextMapLoader.java](../src/main/java/com/tankarena/map/TextMapLoader.java) — 双阶段地图加载器（外部 `resources/maps/*.txt` 优先 → 类路径 `/maps/*.txt` 回退 → `loadOrDefault()` 内置默认兜底，兼容 UTF-8 BOM、空格空地与路径穿越拦截）
+
+### 2. `com.tankarena.match`（已完成 ✅）
+- [MatchRule.java](../src/main/java/com/tankarena/match/MatchRule.java) — 不可变对局规则配置（1v1 / 1v多 / 双人同屏工厂方法、三局两胜、道具刷新参数校验）
+- [MatchSession.java](../src/main/java/com/tankarena/match/MatchSession.java) — 三局两胜有限状态机（`MENU`/`PLAYING`/`PAUSED`/`ROUND_OVER`/`MATCH_OVER`、暂停不计时、`evaluateRoundOutcome()` 自动胜负判定、`MM:SS.ms` 计时格式化、经 `GameEventBus` 发布 `ROUND_ENDED`/`MATCH_ENDED`）
+- [PowerUpSpawnRequest.java](../src/main/java/com/tankarena/match/PowerUpSpawnRequest.java) & [PowerUpSpawner.java](../src/main/java/com/tankarena/match/PowerUpSpawner.java) — 定时道具刷新调度器（支持场上上限暂停、已占据位置净距避让与固定种子确定性测试）
+
+### 3. `com.tankarena.ai`（已完成 ✅）
+- [AiStrategy.java](../src/main/java/com/tankarena/ai/AiStrategy.java) & [AiController.java](../src/main/java/com/tankarena/ai/AiController.java) — 策略接口与人机控制器实现（实现 `TankController`，支持按 `AiDifficulty` 工厂创建与运行时动态切换策略）
+- [AiTactics.java](../src/main/java/com/tankarena/ai/AiTactics.java) — 战术几何工具（最近敌方检索、直线视野 LOS 射线、八方向递增偏转绕障、每 4° 采样 1 次墙面镜像反弹跳弹路径试探）
+- [EasyAiStrategy.java](../src/main/java/com/tankarena/ai/EasyAiStrategy.java)、[NormalAiStrategy.java](../src/main/java/com/tankarena/ai/NormalAiStrategy.java)、[HardAiStrategy.java](../src/main/java/com/tankarena/ai/HardAiStrategy.java) — 简单（随机游走+八方向延迟射击）、普通（追踪绕障+近距切线拉扯+直线瞄准）、困难（精准射击+隔墙 1 次反弹跳弹+附近道具点争夺）
+- [AiMapTests.java](../src/test/java/com/tankarena/AiMapTests.java) — 完整覆盖 4 张官方地图、双阶段加载/兜底、7 类非法格式异常、三局两胜状态机、道具调度以及三档 AI 与隔墙跳弹预判断言
+
+---
+
 ## 三、已沉淀的 Java 课设答辩知识点索引
 
 | 所属模块 | 核心考点 | 代码落地点 |
@@ -122,13 +143,16 @@
 | `engine` | 分轴滑动碰撞防卡死、自适应子步进 + 二分首次接触点防穿墙、连续扫掠线段-圆命中、固定步长累积器防死亡螺旋与「状态先行再发事件」防重入 | [CollisionResolver.java](../src/main/java/com/tankarena/engine/CollisionResolver.java)、[PhysicsEngine.java](../src/main/java/com/tankarena/engine/PhysicsEngine.java)、[GameLoop.java](../src/main/java/com/tankarena/engine/GameLoop.java) |
 | `ui` | Java2D `Graphics2D` 抗锯齿矢量自绘与离屏快照解耦、二阶阻尼弹簧数值动画、多边形轮廓绘制与鼠标 `hitTest` 共用几何体 | [ArenaSceneRenderer.java](../src/main/java/com/tankarena/ui/render/ArenaSceneRenderer.java)、[SpringValue.java](../src/main/java/com/tankarena/ui/vfx/SpringValue.java)、[PauseOverlayRenderer.java](../src/main/java/com/tankarena/ui/overlay/PauseOverlayRenderer.java) |
 | `storage` | `ScoreRepository` 接口与文件实现解耦（依赖倒置）、Java NIO `Files` / `SeekableByteChannel` UTF-8 读写、损坏行跳过与 `Comparator` 多级链式排序 | [ScoreRepository.java](../src/main/java/com/tankarena/storage/ScoreRepository.java)、[FileScoreRepository.java](../src/main/java/com/tankarena/storage/FileScoreRepository.java)、[ScoreRecord.java](../src/main/java/com/tankarena/storage/ScoreRecord.java) |
+| `map` | 自定义受检异常 `MapParseException`、双阶段资源加载（外部 `Files` 优先 + `getResourceAsStream` 类路径回退 + 兜底默认地图）、`List.copyOf` 不可变领域对象与路径穿越防御 | [MapParseException.java](../src/main/java/com/tankarena/map/MapParseException.java)、[ArenaMap.java](../src/main/java/com/tankarena/map/ArenaMap.java)、[TextMapLoader.java](../src/main/java/com/tankarena/map/TextMapLoader.java) |
+| `match` | 有限状态机（`GameState` 五态流转与非法状态守卫）、`Optional` 表达可选刷新指令、固定随机种子实现确定性单元测试、观察者事件发布 | [MatchSession.java](../src/main/java/com/tankarena/match/MatchSession.java)、[PowerUpSpawner.java](../src/main/java/com/tankarena/match/PowerUpSpawner.java) |
+| `ai` | 策略模式运行时切换三档 AI、射线步进检测直线视野（LOS）、八方向递增偏转绕障、基于 AABB 最近点法线的 1 次墙面镜像反弹跳弹预判 | [AiController.java](../src/main/java/com/tankarena/ai/AiController.java)、[AiTactics.java](../src/main/java/com/tankarena/ai/AiTactics.java)、[HardAiStrategy.java](../src/main/java/com/tankarena/ai/HardAiStrategy.java) |
 | `test` | 纯 JDK `assert` 与 `-ea` 启用校验、`try-finally` 恢复全局静态开关状态、离屏 `BufferedImage` 像素断言、分模块无冲突测试组织 | [TestRunner.java](../src/test/java/com/tankarena/TestRunner.java)、[EngineTests.java](../src/test/java/com/tankarena/EngineTests.java)、[UiStorageTests.java](../src/test/java/com/tankarena/UiStorageTests.java) |
 
 ---
 
 ## 四、最近一次验证记录
-- **编译命令**：`.\scripts\build.ps1`（JDK 17，UTF-8）与 `javac -encoding UTF-8 -Xdoclint:all/private`（成员 A 全包及测试零告警）
-- **编译结果**：77 个主源码文件 + 4 个测试源码文件全部编译通过，退出码 `0`，零错误零警告。
+- **编译命令**：`.\scripts\build.ps1`（JDK 17，UTF-8）与 `javac -encoding UTF-8 -Xdoclint:all/private`（成员 A/B 全包及测试零告警）
+- **编译结果**：三方合流全量主源码与 4 个测试源码文件全部编译通过，退出码 `0`，零错误零警告。
 - **测试命令**：`java -ea -cp "out/main;out/test" com.tankarena.TestRunner`
 - **测试结果**：`EngineTests`、`AiMapTests`、`UiStorageTests` 全部断言通过，退出码 `0`。
 - **离屏预览导出**：`java "-Djava.awt.headless=true" -cp out/main com.tankarena.ui.demo.UiScreensPreviewExporter <output-dir>` 成功导出 7 张 `960×648` PNG 验收图（含主菜单彩蛋与全部新增界面）。
