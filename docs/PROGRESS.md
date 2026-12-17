@@ -9,7 +9,7 @@
 | 阶段 | 目标 | 当前状态 |
 | :--- | :--- | :--- |
 | **M0：工程启航与接口契约** | `config` / `math` / `event` / `controller` 公共契约 + 占位类 + 首批单元测试 | **已完成 ✅** |
-| **M1：最小可玩跳弹原型** | `model` / `engine` / `PlayerController` + 简易战场渲染与跳弹 | 下一阶段（待开始） |
+| **M1：最小可玩跳弹原型** | `model` / `engine` / `PlayerController` + 简易战场渲染与跳弹 | **成员 A 实体体系、物理引擎与 60FPS 主循环已完成 ✅**（分支 `cloud`，待联调 `MainFrame`） |
 | **M2：完整战斗与多态扩展** | 血量/三局两胜、2P 同屏、3 种多态道具、双阶段 `.txt` 地图 | 待开始 |
 | **M3：人机 AI 与视听质感** | 3 档 `AiStrategy`、菜单/结算/排行榜 UI、合成音效、战绩读写 | **成员 C 界面与战绩存储已完成 ✅**（分支 `feat/c-ui-audio`，机房无扬声器跳过音效；待联调 `MainFrame`） |
 | **M4：联调验收与答辩交付** | 压力测试、全仓库规范审计、JAR 打包、课设报告与答辩演示 | 待开始 |
@@ -57,6 +57,24 @@
 
 ---
 
+## 二之一、成员 A：实体继承体系、物理引擎与 60FPS 主循环（分支 `cloud` 已完成 ✅）
+
+### 1. `com.tankarena.model`（已完成 ✅）
+- [GameEntity.java](../src/main/java/com/tankarena/model/GameEntity.java) — 抽象实体基类，封装编号、有限坐标校验、碰撞半径、存活生命周期与圆形重叠检测
+- [Wall.java](../src/main/java/com/tankarena/model/Wall.java) — 静态轴对齐障碍墙体实体，封装 `RectBounds`
+- [Bullet.java](../src/main/java/com/tankarena/model/Bullet.java) — 跳弹炮弹实体（默认最多 4 次反弹 / 5 秒 TTL、`ArrayDeque` 历史折线尾迹、`bounceX`/`bounceY`/`bounceCorner` 与贴墙出膛起点修正）
+- [Tank.java](../src/main/java/com/tankarena/model/Tank.java) — 完整战斗坦克实体（3 HP、护盾抵挡、加速 1.45×、三连发 ±15° 散射、跨 ±π 最短弧炮塔平滑插值、开火冷却与渲染遥测字段，完整兼容 M0 三参构造）
+- [PowerUp.java](../src/main/java/com/tankarena/model/PowerUp.java)、[ShieldPowerUp.java](../src/main/java/com/tankarena/model/ShieldPowerUp.java)、[SpeedBoostPowerUp.java](../src/main/java/com/tankarena/model/SpeedBoostPowerUp.java)、[TripleShotPowerUp.java](../src/main/java/com/tankarena/model/TripleShotPowerUp.java) — 多态道具抽象类与 3 种子类，拾取直接 `applyTo(tank)` 满足开闭原则
+
+### 2. `com.tankarena.engine`（已完成 ✅）
+- [GameWorld.java](../src/main/java/com/tankarena/engine/GameWorld.java) — 完整战场世界容器（墙体/坦克/炮弹/道具只读视图、`spawnPowerUp()` 工厂与 `cleanupInactiveEntities()` 安全清理）
+- [CollisionResolver.java](../src/main/java/com/tankarena/engine/CollisionResolver.java) — 分轴贴墙平滑滑动、坦克间对称推离、贴墙炮口防穿墙修正、自适应子步进 + 12 次二分首次接触点镜像反射 + 连续扫掠坦克命中与跳弹自伤判定
+- [PhysicsEngine.java](../src/main/java/com/tankarena/engine/PhysicsEngine.java) — 单帧物理推进统筹，严格遵循「先完成全部状态更新，再同步发布领域事件」的防重入原则
+- [GameLoop.java](../src/main/java/com/tankarena/engine/GameLoop.java) — 零 Swing/AWT 依赖的 60FPS 固定步长累积器主循环（支持确定性 `advance()`、暂停无锁清零累积器、卡顿死亡螺旋钳制与守护线程安全启停）
+- [EngineTests.java](../src/test/java/com/tankarena/EngineTests.java) — 覆盖多态道具、护盾与三连发、斜向贴墙滑动、解析公式跳弹点误差校验、4 次反弹上限、5 秒 TTL、高速防穿薄墙、贴墙开火防穿墙、状态先行事件顺序、自伤开关与主循环累积器测试
+
+---
+
 ## 二之二、成员 C：Java2D 美术、界面体系与本地战绩存储（`feat/c-ui-audio` 已完成 ✅）
 
 > 注：因机房设备无扬声器，`com.tankarena.audio` 合成音效模块按用户确认跳过。所有界面均采用 **P5 高张力剪纸风 + `ArenaTheme` 暗色战术网格**，并将全部装饰星形统一替换为 **Google Gemini 四角星徽彩蛋**。
@@ -100,6 +118,8 @@
 | `math` | 不可变值对象（`final` 类 + `private final` 字段 + 运算返回新对象）、`Objects.requireNonNull` 快速失败、`Double.compare` 与模式匹配 `instanceof`、AABB 钳制求最近点与平方距离免开方优化 | [Vector2D.java](../src/main/java/com/tankarena/math/Vector2D.java)、[RectBounds.java](../src/main/java/com/tankarena/math/RectBounds.java) |
 | `event` | 观察者模式解耦逻辑层与表现层、`@FunctionalInterface` 函数式接口与 Lambda 订阅、`EnumMap` 按枚举高效分组、快照拷贝遍历规避 `ConcurrentModificationException`、静态工厂方法封装语义化事件创建 | [GameEvent.java](../src/main/java/com/tankarena/event/GameEvent.java)、[GameEventBus.java](../src/main/java/com/tankarena/event/GameEventBus.java) |
 | `controller` | 策略模式统一玩家与 AI 操控、DTO 解耦 Swing `KeyEvent` 与领域逻辑、`Collections.unmodifiableList` 只读视图防护、`volatile` 不可变快照保障界面线程与主循环线程可见性 | [InputState.java](../src/main/java/com/tankarena/controller/InputState.java)、[TankController.java](../src/main/java/com/tankarena/controller/TankController.java)、[PlayerController.java](../src/main/java/com/tankarena/controller/PlayerController.java) |
+| `model` | 抽象基类 `GameEntity` 与继承体系、`PowerUp` 多态分派满足开闭原则（OCP）、`ArrayDeque` 维护有界尾迹队列、跨 `±π` 最短弧角差插值 | [GameEntity.java](../src/main/java/com/tankarena/model/GameEntity.java)、[Tank.java](../src/main/java/com/tankarena/model/Tank.java)、[Bullet.java](../src/main/java/com/tankarena/model/Bullet.java)、[PowerUp.java](../src/main/java/com/tankarena/model/PowerUp.java) |
+| `engine` | 分轴滑动碰撞防卡死、自适应子步进 + 二分首次接触点防穿墙、连续扫掠线段-圆命中、固定步长累积器防死亡螺旋与「状态先行再发事件」防重入 | [CollisionResolver.java](../src/main/java/com/tankarena/engine/CollisionResolver.java)、[PhysicsEngine.java](../src/main/java/com/tankarena/engine/PhysicsEngine.java)、[GameLoop.java](../src/main/java/com/tankarena/engine/GameLoop.java) |
 | `ui` | Java2D `Graphics2D` 抗锯齿矢量自绘与离屏快照解耦、二阶阻尼弹簧数值动画、多边形轮廓绘制与鼠标 `hitTest` 共用几何体 | [ArenaSceneRenderer.java](../src/main/java/com/tankarena/ui/render/ArenaSceneRenderer.java)、[SpringValue.java](../src/main/java/com/tankarena/ui/vfx/SpringValue.java)、[PauseOverlayRenderer.java](../src/main/java/com/tankarena/ui/overlay/PauseOverlayRenderer.java) |
 | `storage` | `ScoreRepository` 接口与文件实现解耦（依赖倒置）、Java NIO `Files` / `SeekableByteChannel` UTF-8 读写、损坏行跳过与 `Comparator` 多级链式排序 | [ScoreRepository.java](../src/main/java/com/tankarena/storage/ScoreRepository.java)、[FileScoreRepository.java](../src/main/java/com/tankarena/storage/FileScoreRepository.java)、[ScoreRecord.java](../src/main/java/com/tankarena/storage/ScoreRecord.java) |
 | `test` | 纯 JDK `assert` 与 `-ea` 启用校验、`try-finally` 恢复全局静态开关状态、离屏 `BufferedImage` 像素断言、分模块无冲突测试组织 | [TestRunner.java](../src/test/java/com/tankarena/TestRunner.java)、[EngineTests.java](../src/test/java/com/tankarena/EngineTests.java)、[UiStorageTests.java](../src/test/java/com/tankarena/UiStorageTests.java) |
@@ -107,8 +127,8 @@
 ---
 
 ## 四、最近一次验证记录
-- **编译命令**：`.\scripts\build.ps1`（JDK 17，UTF-8）
-- **编译结果**：67 个主源码文件 + 4 个测试源码文件全部编译通过，退出码 `0`，零错误零警告。
+- **编译命令**：`.\scripts\build.ps1`（JDK 17，UTF-8）与 `javac -encoding UTF-8 -Xdoclint:all/private`（成员 A 全包及测试零告警）
+- **编译结果**：77 个主源码文件 + 4 个测试源码文件全部编译通过，退出码 `0`，零错误零警告。
 - **测试命令**：`java -ea -cp "out/main;out/test" com.tankarena.TestRunner`
 - **测试结果**：`EngineTests`、`AiMapTests`、`UiStorageTests` 全部断言通过，退出码 `0`。
 - **离屏预览导出**：`java "-Djava.awt.headless=true" -cp out/main com.tankarena.ui.demo.UiScreensPreviewExporter <output-dir>` 成功导出 7 张 `960×648` PNG 验收图（含主菜单彩蛋与全部新增界面）。

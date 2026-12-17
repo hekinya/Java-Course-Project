@@ -8,21 +8,31 @@ import com.tankarena.controller.ControlCommand;
 import com.tankarena.controller.InputState;
 import com.tankarena.controller.PlayerController;
 import com.tankarena.controller.TankController;
+import com.tankarena.engine.GameLoop;
 import com.tankarena.engine.GameWorld;
+import com.tankarena.engine.PhysicsEngine;
 import com.tankarena.event.GameEvent;
 import com.tankarena.event.GameEventBus;
 import com.tankarena.event.GameEventListener;
 import com.tankarena.event.GameEventType;
 import com.tankarena.math.RectBounds;
 import com.tankarena.math.Vector2D;
+import com.tankarena.model.Bullet;
+import com.tankarena.model.PowerUp;
+import com.tankarena.model.ShieldPowerUp;
+import com.tankarena.model.SpeedBoostPowerUp;
 import com.tankarena.model.Tank;
+import com.tankarena.model.TripleShotPowerUp;
+import com.tankarena.model.Wall;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 成员 A 负责的核心公共契约与引擎模块单元测试套件。
- * 覆盖 {@code config}、{@code math}、{@code event}、{@code controller} 及 M0 占位契约类。
+ * 成员 A 负责的核心公共契约、实体继承体系与物理引擎单元测试套件。
+ * 覆盖 {@code config}、{@code math}、{@code event}、{@code controller}、{@code model} 与 {@code engine} 全部核心不变量。
  */
 public final class EngineTests {
 
@@ -44,6 +54,11 @@ public final class EngineTests {
         testRectBoundsGeometry();
         testEventBusAndSnapshotSafety();
         testControllerAndWorldContracts();
+        testTankCombatAndPolymorphicPowerUps();
+        testTankWallSlidingAndOverlapSeparation();
+        testBulletRicochetMaxBouncesLifetimeAndAntiTunneling();
+        testPhysicsCombatSelfDamageAndEventOrdering();
+        testGameLoopAccumulatorPauseAndClamp();
         System.out.println("[PASS] EngineTests 全部断言通过");
     }
 
@@ -139,7 +154,6 @@ public final class EngineTests {
         assert bus.getTypedListenerCount(GameEventType.BULLET_BOUNCED) == 1 : "重复定向订阅应自动去重";
         assert bus.getGlobalListenerCount() == 1 : "重复全局订阅应自动去重";
 
-        // 注册一个在回调中主动退订自身的一次性监听器，验证快照遍历不会触发并发修改异常。
         final GameEventListener[] oneShotHolder = new GameEventListener[1];
         oneShotHolder[0] = event -> bus.unsubscribe(GameEventType.BULLET_BOUNCED, oneShotHolder[0]);
         bus.subscribe(GameEventType.BULLET_BOUNCED, oneShotHolder[0]);
@@ -162,7 +176,7 @@ public final class EngineTests {
     }
 
     /**
-     * 验证输入快照、控制指令、玩家控制器及战场世界占位契约。
+     * 验证输入快照、控制指令、玩家控制器及战场世界只读集合契约。
      */
     private static void testControllerAndWorldContracts() {
         InputState diagonalFire = new InputState(true, false, false, true, true);
@@ -206,5 +220,324 @@ public final class EngineTests {
         playerController.resetInput();
         ControlCommand idleCommand = strategyView.decide(blueTank, world, GameConfig.FIXED_TIME_STEP);
         assert idleCommand.equals(ControlCommand.IDLE) : "重置输入后应输出空指令";
+    }
+
+    /**
+     * 验证坦克血量、护盾抵挡、多态三种道具效果、三连发扇形角度、炮塔最短弧插值与非有限参数校验。
+     */
+    private static void testTankCombatAndPolymorphicPowerUps() {
+        Tank tank = new Tank("tank-blue", Team.BLUE, Vector2D.of(200.0, 200.0));
+        assert tank.getHealth() == GameConfig.TANK_DEFAULT_HEALTH : "坦克默认血量应为 3";
+        assert tank.isActive() && tank.canFire() : "新坦克应处于存活且可开火状态";
+
+        // 1. 多态调用三种道具 applyTo，验证护盾/加速/散射效果。
+        PowerUp shield = PowerUp.create("p-shield", PowerUpType.SHIELD, Vector2D.of(200.0, 200.0));
+        PowerUp speed = PowerUp.create("p-speed", PowerUpType.SPEED_BOOST, Vector2D.of(200.0, 200.0));
+        PowerUp triple = PowerUp.create("p-triple", PowerUpType.TRIPLE_SHOT, Vector2D.of(200.0, 200.0));
+        assert shield instanceof ShieldPowerUp : "SHIELD 工厂应返回 ShieldPowerUp";
+        assert speed instanceof SpeedBoostPowerUp : "SPEED_BOOST 工厂应返回 SpeedBoostPowerUp";
+        assert triple instanceof TripleShotPowerUp : "TRIPLE_SHOT 工厂应返回 TripleShotPowerUp";
+
+        for (PowerUp item : List.of(shield, speed, triple)) {
+            item.applyTo(tank);
+        }
+        assert tank.getShieldCharges() == 1 : "护盾道具应提供 1 层护盾";
+        assert tank.hasSpeedBoost() : "加速道具应激活加速状态";
+        assert Math.abs(tank.getCurrentMoveSpeed() - GameConfig.TANK_MOVE_SPEED * GameConfig.SPEED_BOOST_MULTIPLIER) < EPSILON
+                : "加速状态下移速应提升至 1.45 倍";
+        assert tank.getTripleShotAmmo() == GameConfig.TRIPLE_SHOT_AMMO_COUNT : "散射道具应补充 3 发强化弹药";
+
+        // 2. 护盾抵挡伤害不扣血，后续 3 次伤害击毁坦克。
+        assert !tank.takeDamage(1) : "护盾抵挡时应返回 false 且不扣生命值";
+        assert tank.getShieldCharges() == 0 && tank.getHealth() == 3 : "护盾消耗后血量仍应为 3";
+        assert tank.takeDamage(1) && tank.getHealth() == 2 : "第 1 次实伤后血量应为 2";
+
+        // 3. 三连发开火产生 3 颗扇形 ±15° 炮弹并进入冷却。
+        tank.setTurretAngle(0.0);
+        List<Bullet> tripleBullets = tank.fire();
+        assert tripleBullets.size() == 3 : "持有散射弹药时应一次齐射 3 颗炮弹";
+        assert !tank.canFire() : "开火后应立即进入冷却";
+        assert tank.getTripleShotAmmo() == GameConfig.TRIPLE_SHOT_AMMO_COUNT - 1 : "开火后应消耗 1 发散射弹药";
+        double angleSpread = Math.abs(tripleBullets.get(2).getVelocity().angle() - tripleBullets.get(0).getVelocity().angle());
+        assert Math.abs(angleSpread - GameConfig.TRIPLE_SHOT_SPREAD_RADIANS * 2.0) < 1e-4
+                : "三连发最外侧两发炮弹夹角应为 30 度";
+
+        // 4. 加速到期自动恢复基础移速。
+        tank.update(GameConfig.SPEED_BOOST_DURATION_SECONDS + 0.1);
+        assert !tank.hasSpeedBoost() && Math.abs(tank.getCurrentMoveSpeed() - GameConfig.TANK_MOVE_SPEED) < EPSILON
+                : "加速到期后应恢复基础移速";
+
+        // 5. 炮塔跨 ±π 边界应走最短弧插值（例如从 170° 转向 -170° 应正向跨过 π，而非逆向绕远路）。
+        tank.setTurretAngle(Math.toRadians(170.0));
+        tank.updateOrientation(ControlCommand.withAim(Direction.NONE, false, Math.toRadians(-170.0)), 0.01);
+        assert tank.getTurretAngle() > Math.toRadians(170.0) || tank.getTurretAngle() < Math.toRadians(-170.0)
+                : "炮塔转向应沿最短弧跨过 ±π 边界";
+
+        // 6. 校验非有限数值与非法参数拦截。
+        for (double invalid : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            boolean caughtTurret = false;
+            try {
+                tank.setTurretAngle(invalid);
+            } catch (IllegalArgumentException expected) {
+                caughtTurret = true;
+            }
+            assert caughtTurret : "Tank.setTurretAngle 应拦截非有限值: " + invalid;
+
+            boolean caughtUpdate = false;
+            try {
+                tank.update(invalid);
+            } catch (IllegalArgumentException expected) {
+                caughtUpdate = true;
+            }
+            assert caughtUpdate : "Tank.update 应拦截非有限时间步长: " + invalid;
+        }
+    }
+
+    /**
+     * 验证坦克斜向贴墙时的分轴平滑滑动不卡死、不穿墙，以及多辆重叠坦克的对称推离。
+     */
+    private static void testTankWallSlidingAndOverlapSeparation() {
+        GameWorld world = new GameWorld();
+        // 放置一整条顶部水平墙体 y in [0, 40]。
+        world.addWall(new Wall("top-wall", new RectBounds(0.0, 0.0, 960.0, 40.0)));
+
+        PlayerController controller = new PlayerController(new InputState(true, false, false, true, false));
+        Tank slider = new Tank("p1", Team.BLUE, Vector2D.of(200.0, 60.0), controller);
+        world.addTank(slider);
+
+        PhysicsEngine engine = new PhysicsEngine();
+        for (int frame = 0; frame < 60; frame++) {
+            engine.step(world, GameConfig.FIXED_TIME_STEP);
+            assert slider.getPosition().getY() >= 40.0 + GameConfig.TANK_RADIUS - 0.05
+                    : "坦克绝不能穿透顶部墙体，当前 Y=" + slider.getPosition().getY();
+        }
+        assert slider.getPosition().getX() > 280.0
+                : "按住右上斜向贴墙时坦克应沿墙面顺滑右移，当前 X=" + slider.getPosition().getX();
+
+        // 验证两辆重叠坦克会被物理引擎平滑推离至至少 2 * TANK_RADIUS 间距。
+        GameWorld overlapWorld = new GameWorld();
+        Tank t1 = new Tank("t1", Team.BLUE, Vector2D.of(300.0, 300.0));
+        Tank t2 = new Tank("t2", Team.RED, Vector2D.of(310.0, 300.0));
+        overlapWorld.addTank(t1);
+        overlapWorld.addTank(t2);
+        engine.step(overlapWorld, GameConfig.FIXED_TIME_STEP);
+        assert t1.getPosition().distanceTo(t2.getPosition()) >= GameConfig.TANK_RADIUS * 2.0 - 0.05
+                : "重叠坦克应被推离至不重叠间距";
+    }
+
+    /**
+     * 使用独立解析公式验证炮弹精确镜像反射、最大 4 次反弹上限、5 秒自然消散、高速防穿薄墙与贴墙开火防穿墙。
+     */
+    private static void testBulletRicochetMaxBouncesLifetimeAndAntiTunneling() {
+        PhysicsEngine engine = new PhysicsEngine();
+
+        // 1. 精确镜像反射与事件/尾迹验证：炮弹从 (200, 100) 以 (300, -300) 射向 y=40 水平墙，理论接触点为 (255, 45)。
+        GameWorld bounceWorld = new GameWorld();
+        bounceWorld.addWall(new Wall("top", new RectBounds(0.0, 0.0, 960.0, 40.0)));
+        List<GameEvent> bounceEvents = new ArrayList<>();
+        bounceWorld.getEventBus().subscribe(GameEventType.BULLET_BOUNCED, bounceEvents::add);
+
+        Bullet angledBullet = new Bullet(
+                "b-angled", "p1", Team.BLUE, Vector2D.of(200.0, 100.0), Vector2D.of(300.0, -300.0)
+        );
+        bounceWorld.addBullet(angledBullet);
+        for (int frame = 0; frame < 20; frame++) {
+            engine.step(bounceWorld, GameConfig.FIXED_TIME_STEP);
+        }
+        assert bounceEvents.size() == 1 : "应精确触发 1 次墙面反弹事件";
+        Vector2D actualContact = bounceEvents.get(0).getPosition();
+        assert Math.abs(actualContact.getX() - 255.0) < 0.05 && Math.abs(actualContact.getY() - 45.0) < 0.05
+                : "独立解析公式期望反弹点 (255, 45)，实际为 " + actualContact;
+        assert angledBullet.getVelocity().getX() > 0.0 && angledBullet.getVelocity().getY() > 0.0
+                : "撞水平顶墙后应保持 vx>0 且翻转 vy>0";
+        assert angledBullet.getRemainingBounces() == GameConfig.BULLET_MAX_BOUNCES - 1
+                : "反弹 1 次后剩余反弹次数应为 3";
+        assert angledBullet.getTrailPoints().size() >= 2 : "反弹后尾迹队列应包含发射点与折点";
+
+        // 2. 最大 4 次反弹上限验证：两堵近距离竖墙之间水平来回反弹，第 5 次撞墙应销毁并清理。
+        GameWorld corridorWorld = new GameWorld();
+        corridorWorld.addWall(new Wall("left", new RectBounds(100.0, 0.0, 40.0, 600.0)));
+        corridorWorld.addWall(new Wall("right", new RectBounds(220.0, 0.0, 40.0, 600.0)));
+        AtomicInteger corridorBounces = new AtomicInteger(0);
+        corridorWorld.getEventBus().subscribe(GameEventType.BULLET_BOUNCED, e -> corridorBounces.incrementAndGet());
+
+        Bullet pingPong = new Bullet(
+                "b-pingpong", "p1", Team.BLUE, Vector2D.of(180.0, 300.0), Vector2D.of(GameConfig.BULLET_SPEED, 0.0)
+        );
+        corridorWorld.addBullet(pingPong);
+        for (int frame = 0; frame < 120; frame++) {
+            engine.step(corridorWorld, GameConfig.FIXED_TIME_STEP);
+        }
+        assert corridorBounces.get() == GameConfig.BULLET_MAX_BOUNCES
+                : "炮弹应精确反弹 4 次后在第 5 次撞墙时消散，实际反弹次数=" + corridorBounces.get();
+        assert corridorWorld.getBullets().isEmpty() : "耗尽反弹次数后炮弹应已被清理出战场";
+
+        // 3. 5 秒存活时间（TTL）自然消散验证。
+        GameWorld ttlWorld = new GameWorld();
+        Bullet ttlBullet = new Bullet("b-ttl", "p1", Team.BLUE, Vector2D.of(100.0, 300.0), Vector2D.of(60.0, 0.0));
+        ttlWorld.addBullet(ttlBullet);
+        for (int frame = 0; frame < 305; frame++) {
+            engine.step(ttlWorld, GameConfig.FIXED_TIME_STEP);
+        }
+        assert ttlWorld.getBullets().isEmpty() : "存活满 5 秒后炮弹应自然消散并被清理";
+
+        // 4. 高速防穿薄墙验证：以 1200px/s 射向 10px 薄墙，绝不可穿墙到右侧 x > 310。
+        GameWorld thinWallWorld = new GameWorld();
+        thinWallWorld.addWall(new Wall("thin", new RectBounds(300.0, 0.0, 10.0, 600.0)));
+        Bullet fastBullet = new Bullet("b-fast", "p1", Team.BLUE, Vector2D.of(260.0, 300.0), Vector2D.of(1200.0, 0.0));
+        thinWallWorld.addBullet(fastBullet);
+        for (int frame = 0; frame < 10; frame++) {
+            engine.step(thinWallWorld, GameConfig.FIXED_TIME_STEP);
+            assert fastBullet.getPosition().getX() <= 300.0 - GameConfig.BULLET_RADIUS + 0.05
+                    : "高速炮弹绝不能穿透 10px 薄墙，当前 X=" + fastBullet.getPosition().getX();
+        }
+        assert fastBullet.getVelocity().getX() < 0.0 : "撞击薄墙后速度应已镜像反向";
+
+        // 5. 坦克紧贴竖墙开火防炮口穿墙验证。
+        GameWorld flushWorld = new GameWorld();
+        flushWorld.addWall(new Wall("barrier", new RectBounds(300.0, 0.0, 40.0, 600.0)));
+        PlayerController fireRight = new PlayerController(new InputState(false, false, false, false, true));
+        Tank flushTank = new Tank("flush-p1", Team.BLUE, Vector2D.of(285.0, 300.0), fireRight);
+        flushTank.setTurretAngle(0.0);
+        flushWorld.addTank(flushTank);
+        for (int frame = 0; frame < 5; frame++) {
+            engine.step(flushWorld, GameConfig.FIXED_TIME_STEP);
+            for (Bullet b : flushWorld.getBullets()) {
+                assert b.getPosition().getX() <= 300.0 - GameConfig.BULLET_RADIUS + 0.1
+                        : "贴墙开火的炮弹绝不能从墙体另一侧穿出，当前 X=" + b.getPosition().getX();
+            }
+        }
+    }
+
+    /**
+     * 验证战斗命中先改状态再发事件、道具拾取先改状态再发事件，以及 {@code selfDamageEnabled} 自伤规则开关。
+     */
+    private static void testPhysicsCombatSelfDamageAndEventOrdering() {
+        PhysicsEngine engine = new PhysicsEngine();
+
+        // 1. 命中击毁与状态先行顺序验证。
+        GameWorld combatWorld = new GameWorld();
+        Tank victim = new Tank("red-victim", Team.RED, Vector2D.of(260.0, 200.0));
+        victim.takeDamage(2); // 剩余 1 点血
+        combatWorld.addTank(victim);
+
+        AtomicBoolean hitSawZeroHealth = new AtomicBoolean(false);
+        AtomicBoolean destroyedSawInactive = new AtomicBoolean(false);
+        combatWorld.getEventBus().subscribe(GameEventType.TANK_HIT, event -> {
+            assert victim.getHealth() == 0 && !victim.isActive()
+                    : "发布 TANK_HIT 时坦克生命值与存活状态应已完成更新";
+            hitSawZeroHealth.set(true);
+        });
+        combatWorld.getEventBus().subscribe(GameEventType.TANK_DESTROYED, event -> {
+            assert !victim.isActive() : "发布 TANK_DESTROYED 时坦克应已标记为失效";
+            destroyedSawInactive.set(true);
+        });
+
+        Bullet lethalBullet = new Bullet(
+                "b-lethal", "blue-1", Team.BLUE, Vector2D.of(200.0, 200.0), Vector2D.of(GameConfig.BULLET_SPEED, 0.0)
+        );
+        combatWorld.addBullet(lethalBullet);
+        for (int frame = 0; frame < 15; frame++) {
+            engine.step(combatWorld, GameConfig.FIXED_TIME_STEP);
+        }
+        assert hitSawZeroHealth.get() && destroyedSawInactive.get() : "致命命中应先更新状态再依次触发受击与击毁事件";
+        assert combatWorld.getBullets().isEmpty() : "命中目标后炮弹应被销毁并清理";
+
+        // 2. 道具拾取多态生效与状态先行顺序验证。
+        GameWorld pickupWorld = new GameWorld();
+        Tank picker = new Tank("blue-picker", Team.BLUE, Vector2D.of(300.0, 300.0));
+        pickupWorld.addTank(picker);
+        PowerUp spawned = pickupWorld.spawnPowerUp(PowerUpType.SHIELD, Vector2D.of(310.0, 300.0));
+        AtomicBoolean pickupVerified = new AtomicBoolean(false);
+        pickupWorld.getEventBus().subscribe(GameEventType.POWER_UP_PICKED, event -> {
+            assert picker.hasShield() && !spawned.isActive()
+                    : "发布 POWER_UP_PICKED 时护盾应已生效且道具已销毁";
+            pickupVerified.set(true);
+        });
+        engine.step(pickupWorld, GameConfig.FIXED_TIME_STEP);
+        assert pickupVerified.get() && pickupWorld.getPowerUps().isEmpty() : "道具拾取后应触发事件并清理出战场";
+
+        // 3. 跳弹自伤开关验证（使用 try-finally 恢复全局开关）。
+        boolean originalSelfDamage = GameConfig.isSelfDamageEnabled();
+        try {
+            // 关闭自伤：反弹回来的己方炮弹不应伤害发射者。
+            GameConfig.setSelfDamageEnabled(false);
+            Tank safeShooter = simulateSelfRicochet(engine);
+            assert safeShooter.getHealth() == GameConfig.TANK_DEFAULT_HEALTH
+                    : "关闭跳弹自伤时，反弹炮弹不应伤害发射者自身";
+
+            // 开启自伤：经过 1 次反弹回到己方身上的炮弹应扣除 1 点生命值。
+            GameConfig.setSelfDamageEnabled(true);
+            Tank hurtShooter = simulateSelfRicochet(engine);
+            assert hurtShooter.getHealth() == GameConfig.TANK_DEFAULT_HEALTH - 1
+                    : "开启跳弹自伤时，经过反弹的炮弹应击中并伤害发射者自身";
+        } finally {
+            GameConfig.setSelfDamageEnabled(originalSelfDamage);
+        }
+    }
+
+    /**
+     * 辅助仿真：让坦克向右侧竖墙垂直发射一发炮弹并反弹回自身，用于验证跳弹自伤开关。
+     *
+     * @param engine 物理引擎
+     * @return 仿真结束后的发射坦克实例
+     */
+    private static Tank simulateSelfRicochet(PhysicsEngine engine) {
+        GameWorld world = new GameWorld();
+        world.addWall(new Wall("reflect-wall", new RectBounds(300.0, 0.0, 40.0, 600.0)));
+        Tank shooter = new Tank("self-shooter", Team.BLUE, Vector2D.of(220.0, 300.0));
+        shooter.setTurretAngle(0.0);
+        world.addTank(shooter);
+        for (Bullet bullet : shooter.fire()) {
+            world.addBullet(bullet);
+        }
+        for (int frame = 0; frame < 45; frame++) {
+            engine.step(world, GameConfig.FIXED_TIME_STEP);
+        }
+        return shooter;
+    }
+
+    /**
+     * 验证 60 FPS 固定步长主循环的时间累积器、暂停语义、卡顿钳制与后台线程安全启停。
+     */
+    private static void testGameLoopAccumulatorPauseAndClamp() {
+        AtomicInteger updateCount = new AtomicInteger(0);
+        AtomicInteger renderCount = new AtomicInteger(0);
+        GameLoop loop = new GameLoop(
+                dt -> {
+                    assert Math.abs(dt - GameConfig.FIXED_TIME_STEP) < EPSILON : "每次回调步长应严格等于 1/60 秒";
+                    updateCount.incrementAndGet();
+                },
+                renderCount::incrementAndGet
+        );
+
+        int steps = loop.advance(GameConfig.FIXED_TIME_STEP * 3.0);
+        assert steps == 3 && updateCount.get() == 3 && renderCount.get() == 1
+                : "推进 3 帧时间应执行 3 次固定物理步与 1 次渲染";
+
+        loop.pause();
+        assert loop.isPaused() && loop.advance(0.1) == 0 : "暂停期间推进时间应返回 0 步";
+        assert updateCount.get() == 3 : "暂停期间不应触发物理更新回调";
+        loop.resume();
+
+        // 模拟切屏 2 秒卡顿，验证死亡螺旋钳制（最多只按 MAX_FRAME_DELTA_SECONDS=0.25s 执行 15 步）。
+        int clampedSteps = loop.advance(2.0);
+        assert clampedSteps == 15 : "2 秒卡顿应被钳制为最多 15 步，实际步数=" + clampedSteps;
+
+        for (double invalid : new double[]{-0.01, Double.NaN, Double.POSITIVE_INFINITY}) {
+            boolean caught = false;
+            try {
+                loop.advance(invalid);
+            } catch (IllegalArgumentException expected) {
+                caught = true;
+            }
+            assert caught : "GameLoop.advance 应拦截非法流逝时间: " + invalid;
+        }
+
+        // 验证后台守护线程可正常启停且不泄漏运行状态。
+        loop.start();
+        assert loop.isRunning() : "start() 后主循环应处于运行状态";
+        loop.stop();
+        assert !loop.isRunning() : "stop() 后主循环应已安全停止";
     }
 }
