@@ -117,6 +117,22 @@ public final class MatchSession {
     }
 
     /**
+     * 重开当前回合，清除本回合计时和胜方记录，并从整场用时中扣除本次未完成的战斗时长。
+     * 保留回合编号和双方胜场，重新进入战斗状态。
+     *
+     * @throws IllegalStateException 如果当前不处于 {@link GameState#PLAYING} 或 {@link GameState#PAUSED} 状态
+     */
+    public void restartCurrentRound() {
+        if (state != GameState.PLAYING && state != GameState.PAUSED) {
+            throw new IllegalStateException("仅允许在 PLAYING 或 PAUSED 状态下重开回合，当前状态: " + state);
+        }
+        matchElapsedSeconds = Math.max(0.0, matchElapsedSeconds - roundElapsedSeconds);
+        roundElapsedSeconds = 0.0;
+        lastRoundWinner = null;
+        state = GameState.PLAYING;
+    }
+
+    /**
      * 返回主菜单状态。
      */
     public void returnToMenu() {

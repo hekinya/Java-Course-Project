@@ -62,6 +62,7 @@ public final class AiMapTests {
         testDualStageClasspathAndCustomMapLoading();
         testMapFormatAndWindowsPathValidationErrors();
         testMatchSessionBestOfThreeAndReentrancy();
+        testRestartCurrentRound();
         testPowerUpSpawnerScheduling();
         testAiStrategiesTurretAlignmentAndRicochetGeometry();
         testAiNavigationAntiOscillationAndSupplyCooldown();
@@ -338,6 +339,58 @@ public final class AiMapTests {
     }
 
     /**
+     * 验证重开回合只扣除未完成回合的用时，并限制可重开的对局状态。
+     */
+    private static void testRestartCurrentRound() {
+        ArenaMap map = new TextMapLoader(resolveProjectMapsDirectory()).loadOrDefault("01_crossfire");
+        MatchSession session = new MatchSession(MatchRule.localTwoPlayer(), map, new GameEventBus());
+        assertRestartRejected(session, GameState.MENU);
+
+        session.startMatch();
+        session.tick(8.0);
+        session.finishRound(Team.BLUE);
+        assertRestartRejected(session, GameState.ROUND_OVER);
+        session.startNextRound();
+        session.tick(4.0);
+        session.finishRound(Team.RED);
+        session.startNextRound();
+
+        for (GameState initialState : List.of(GameState.PAUSED, GameState.PLAYING)) {
+            session.tick(17.0);
+            if (initialState == GameState.PAUSED) {
+                session.pause();
+            }
+            assert session.getState() == initialState;
+            session.restartCurrentRound();
+            assert session.getState() == GameState.PLAYING;
+            assert session.getRoundElapsedSeconds() == 0.0 : "重开后回合计时应清零";
+            assert session.getMatchElapsedSeconds() == 12.0 : "整场用时应仅保留已完成的回合";
+            assert session.getRoundNumber() == 3 : "重开后回合编号应保持不变";
+            assert session.getBlueWins() == 1 && session.getRedWins() == 1 : "重开后比分应保持不变";
+            assert session.getLastRoundWinner() == null;
+        }
+
+        session.finishRound(Team.BLUE);
+        assertRestartRejected(session, GameState.MATCH_OVER);
+    }
+
+    /**
+     * 验证会话在指定状态下拒绝重开回合。
+     *
+     * @param session 待验证的对局会话
+     * @param expectedState 预期禁止重开的状态
+     */
+    private static void assertRestartRejected(MatchSession session, GameState expectedState) {
+        assert session.getState() == expectedState;
+        try {
+            session.restartCurrentRound();
+            throw new AssertionError(expectedState + " 状态下重开回合应抛出 IllegalStateException");
+        } catch (IllegalStateException expected) {
+            assert session.getState() == expectedState : "拒绝重开时应保留原状态";
+        }
+    }
+
+    /**
      * 验证道具刷新调度器的冷却计时、上限暂停、占据点避让与重置行为。
      */
     private static void testPowerUpSpawnerScheduling() {
@@ -356,6 +409,13 @@ public final class AiMapTests {
         assert spawned.isPresent() : "存在空闲刷新点时应成功生成刷新请求";
         assert spawned.get().getPosition().equals(allOccupied.get(1)) : "应避开被占据点并选择另一个空闲刷新点";
         assert Math.abs(spawner.getRemainingCooldownSeconds() - 4.0) < 1e-6 : "刷新成功后冷却应重置为完整间隔";
+
+        assert spawner.update(3.0, 0, List.of()).isEmpty();
+        assert spawner.getRemainingCooldownSeconds() == 1.0;
+        spawner.reset();
+        assert spawner.getRemainingCooldownSeconds() == 4.0 : "重置后应恢复完整冷却间隔";
+        assert spawner.update(1.0, 0, List.of()).isEmpty() : "重置前的累计计时不应触发刷新";
+        assert spawner.update(3.0, 0, List.of()).isPresent() : "重置后经过完整间隔应刷新";
     }
 
     /**

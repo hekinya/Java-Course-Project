@@ -54,18 +54,19 @@ import java.awt.event.MouseEvent;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
- * 【补齐说明】本类由 AI 助手按 M1 联调需求补齐，是战斗主画面：承载对局会话、物理引擎、
- * 主循环、输入翻译、Java2D 渲染、暂停与结算覆盖层、道具刷新调度和战绩保存。
- * 全程在 Swing 事件分发线程上更新与绘制，避免游戏状态被多线程同时修改。
+ * Swing 战斗画布，在事件分发线程上协调对局更新、键盘输入和 Java2D 渲染。
+ * 负责显示暂停与结算菜单，并调度道具刷新和保存战绩。
  */
 public final class ArenaCanvas extends JPanel {
 
-    /** 序列化版本号（【补齐说明】与既有 Swing 面板保持一致的序列化约定）。 */
+    /** 序列化版本号。 */
     private static final long serialVersionUID = 1L;
 
     /** 界面刷新定时器间隔（毫秒），由固定步长调度器决定真正执行的逻辑步数。 */
@@ -119,6 +120,9 @@ public final class ArenaCanvas extends JPanel {
 
     /** 键盘事件到 PlayerController 输入快照的翻译器。 */
     private final KeyboardInput keyboardInput;
+
+    /** 当前尚未松开的暂停和确认键，用于过滤系统重复派发的按键事件。 */
+    private final Set<Integer> heldActionKeys = new HashSet<>();
 
     /** 主窗口导航监听器，可为 {@code null}。 */
     private BattleNavigationListener navigationListener;
@@ -210,6 +214,7 @@ public final class ArenaCanvas extends JPanel {
             @Override
             public void focusLost(FocusEvent event) {
                 keyboardInput.reset();
+                heldActionKeys.clear();
             }
         });
     }
@@ -233,7 +238,6 @@ public final class ArenaCanvas extends JPanel {
         pauseSelectionIndex = 0;
         resultSelectionIndex = 0;
         animationTimeSeconds = 0.0;
-        lastFrameNanos = 0L;
         session.startMatch();
         resetRoundEntities();
         started = true;
@@ -253,6 +257,7 @@ public final class ArenaCanvas extends JPanel {
         frameTimer.stop();
         gameLoop.pause();
         keyboardInput.reset();
+        heldActionKeys.clear();
     }
 
     /**
@@ -278,12 +283,12 @@ public final class ArenaCanvas extends JPanel {
         frameTimer.stop();
         gameLoop.pause();
         keyboardInput.reset();
+        heldActionKeys.clear();
         super.removeNotify();
     }
 
     /**
-     * 重建当前回合的全部战场实体（地图墙体、坦克、控制器与物理引擎），
-     * 保持对局会话的比分与状态不被重置。
+     * 重建战场实体、控制器和物理引擎，并复位道具刷新、输入和画布的帧计时。
      */
     private void resetRoundEntities() {
         effects.clear();
@@ -472,6 +477,17 @@ public final class ArenaCanvas extends JPanel {
     }
 
     /**
+     * 判断按键是否用于暂停切换或菜单确认，每次按住只触发一次。
+     *
+     * @param keyCode 按键编码
+     * @return 用于切换暂停或确认菜单的按键返回 {@code true}
+     */
+    private static boolean isNonRepeatingActionKey(int keyCode) {
+        return keyCode == KeyEvent.VK_P || keyCode == KeyEvent.VK_ESCAPE
+                || keyCode == KeyEvent.VK_ENTER || keyCode == KeyEvent.VK_SPACE;
+    }
+
+    /**
      * 处理战斗中按下的系统与覆盖层导航按键。
      *
      * @param keyCode 按键编码
@@ -536,11 +552,10 @@ public final class ArenaCanvas extends JPanel {
         switch (action) {
             case RESUME -> togglePause();
             case RESTART_ROUND -> {
+                session.restartCurrentRound();
                 resetRoundEntities();
-                session.resume();
-                keyboardInput.reset();
+                gameLoop.reset();
                 gameLoop.start();
-                previousState = session.getState();
                 repaint();
             }
             case CONTROLS -> {
@@ -569,11 +584,8 @@ public final class ArenaCanvas extends JPanel {
                 } else if (session.getState() == GameState.ROUND_OVER) {
                     session.startNextRound();
                     resetRoundEntities();
-                    keyboardInput.reset();
                     gameLoop.reset();
                     gameLoop.start();
-                    lastFrameNanos = 0L;
-                    previousState = session.getState();
                     repaint();
                 }
             }
@@ -819,7 +831,7 @@ public final class ArenaCanvas extends JPanel {
     }
 
     /**
-     * 键盘事件处理器：所有按键先交给输入翻译器，再按当前对局状态处理暂停与覆盖层导航。
+     * 键盘事件处理器，持续更新战斗输入，过滤重复的暂停和确认按键事件。
      */
     private final class CanvasKeyHandler extends KeyAdapter {
 
@@ -831,7 +843,10 @@ public final class ArenaCanvas extends JPanel {
         @Override
         public void keyPressed(KeyEvent event) {
             keyboardInput.keyPressed(event);
-            handleActionKey(event.getKeyCode());
+            int keyCode = event.getKeyCode();
+            if (!isNonRepeatingActionKey(keyCode) || heldActionKeys.add(keyCode)) {
+                handleActionKey(keyCode);
+            }
         }
 
         /**
@@ -842,6 +857,7 @@ public final class ArenaCanvas extends JPanel {
         @Override
         public void keyReleased(KeyEvent event) {
             keyboardInput.keyReleased(event);
+            heldActionKeys.remove(event.getKeyCode());
         }
     }
 

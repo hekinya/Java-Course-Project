@@ -6,13 +6,19 @@ import com.tankarena.config.GameMode;
 import com.tankarena.config.GameState;
 import com.tankarena.config.PowerUpType;
 import com.tankarena.config.Team;
+import com.tankarena.engine.GameLoop;
 import com.tankarena.event.GameEvent;
 import com.tankarena.event.GameEventBus;
 import com.tankarena.event.GameEventType;
+import com.tankarena.map.TextMapLoader;
+import com.tankarena.match.MatchRule;
+import com.tankarena.match.MatchSession;
 import com.tankarena.math.RectBounds;
 import com.tankarena.math.Vector2D;
 import com.tankarena.storage.FileScoreRepository;
 import com.tankarena.storage.ScoreRecord;
+import com.tankarena.ui.ArenaCanvas;
+import com.tankarena.ui.KeyboardInput;
 import com.tankarena.ui.leaderboard.LeaderboardPanel;
 import com.tankarena.ui.manual.ControlsManualPanel;
 import com.tankarena.ui.menu.MenuAction;
@@ -37,12 +43,19 @@ import com.tankarena.ui.vfx.VisualEffectManager;
 
 import javax.swing.JComponent;
 import javax.swing.KeyStroke;
+import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import java.awt.Graphics2D;
 import java.awt.event.ActionEvent;
+import java.awt.event.FocusEvent;
+import java.awt.event.FocusListener;
 import java.awt.event.KeyEvent;
+import java.awt.event.KeyListener;
 import java.awt.event.MouseEvent;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -67,6 +80,7 @@ public final class UiStorageTests {
      */
     public static void runAll() {
         testUiLayoutAndStateContracts();
+        testArenaRoundRestartAndKeyRepeat();
         testSpringValue();
         testEventEffects();
         testSceneRendering();
@@ -78,6 +92,127 @@ public final class UiStorageTests {
         testOverlaysRenderingAndHitTest();
         testNewPanelsRenderingAndState();
         System.out.println("[PASS] UiStorageTests 全部断言通过");
+    }
+
+    /**
+     * 在 Swing 事件分发线程上验证回合重开、按键去重、连续菜单导航及焦点丢失后的输入恢复。
+     */
+    private static void testArenaRoundRestartAndKeyRepeat() {
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                ArenaCanvas canvas = new ArenaCanvas(MatchRule.localTwoPlayer(),
+                        new TextMapLoader().loadOrDefault("01_crossfire"), new FileScoreRepository());
+                try {
+                    MatchSession session = readCanvasField(canvas, "session", MatchSession.class);
+                    KeyboardInput keyboardInput = readCanvasField(canvas, "keyboardInput", KeyboardInput.class);
+                    GameLoop gameLoop = readCanvasField(canvas, "gameLoop", GameLoop.class);
+                    canvas.startMatch();
+                    session.tick(17.0);
+
+                    // 主动推进一帧并累积不足一个固定步的时间，验证重开时确实清除了旧计时。
+                    Timer frameTimer = readCanvasField(canvas, "frameTimer", Timer.class);
+                    frameTimer.getActionListeners()[0].actionPerformed(
+                            new ActionEvent(frameTimer, ActionEvent.ACTION_PERFORMED, "frame"));
+                    long frameNanos = readCanvasField(canvas, "lastFrameNanos", Long.class);
+                    assert frameNanos != 0L;
+                    gameLoop.advance(frameNanos + 1_000_000L, deltaSeconds -> {});
+                    assert gameLoop.getAccumulatorSeconds() > 0.0;
+
+                    KeyListener listener = canvas.getKeyListeners()[0];
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_DOWN));
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_P));
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_P));
+                    assert session.getState() == GameState.PAUSED : "长按暂停键不应立即继续";
+
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_DOWN));
+                    assert readCanvasField(canvas, "pauseSelectionIndex", Integer.class) == 1
+                            : "战斗中按住的方向键应能在暂停后立即导航";
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_DOWN));
+                    assert readCanvasField(canvas, "pauseSelectionIndex", Integer.class) == 2
+                            : "长按方向键应连续导航";
+                    listener.keyReleased(arenaKeyEvent(canvas, KeyEvent.KEY_RELEASED, KeyEvent.VK_DOWN));
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_S));
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_S));
+                    assert readCanvasField(canvas, "pauseSelectionIndex", Integer.class) == 0
+                            : "长按 S 应连续导航并回到首项";
+                    listener.keyReleased(arenaKeyEvent(canvas, KeyEvent.KEY_RELEASED, KeyEvent.VK_S));
+
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_DOWN));
+                    listener.keyReleased(arenaKeyEvent(canvas, KeyEvent.KEY_RELEASED, KeyEvent.VK_DOWN));
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_SPACE));
+                    listener.keyReleased(arenaKeyEvent(canvas, KeyEvent.KEY_RELEASED, KeyEvent.VK_SPACE));
+                    assert session.getState() == GameState.PLAYING : "重开后应进入战斗";
+                    assert session.getRoundElapsedSeconds() == 0.0 : "重开后回合计时应清零";
+                    assert session.getMatchElapsedSeconds() == 0.0 : "首回合重开后整场计时应清零";
+                    assert readCanvasField(canvas, "lastFrameNanos", Long.class) == 0L : "重开应清除上一帧时间戳";
+                    assert gameLoop.getAccumulatorSeconds() == 0.0 : "重开应清空固定步时间累加器";
+
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_P));
+                    assert session.getState() == GameState.PLAYING : "重开前一直按住的暂停键不应再次暂停";
+
+                    FocusEvent focusLost = new FocusEvent(canvas, FocusEvent.FOCUS_LOST);
+                    for (FocusListener focusListener : canvas.getFocusListeners()) {
+                        focusListener.focusLost(focusLost);
+                    }
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_P));
+                    assert session.getState() == GameState.PAUSED : "焦点丢失清理后重新按 P 应正常暂停";
+                    listener.keyReleased(arenaKeyEvent(canvas, KeyEvent.KEY_RELEASED, KeyEvent.VK_P));
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_P));
+                    assert session.getState() == GameState.PLAYING : "松开后重新按下暂停键应继续";
+                    listener.keyReleased(arenaKeyEvent(canvas, KeyEvent.KEY_RELEASED, KeyEvent.VK_P));
+
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_ENTER));
+                    assert keyboardInput.getPlayerTwoInput().isFiring() : "Enter 应继续触发 P2 射击";
+                    session.finishRound(Team.BLUE);
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_ENTER));
+                    assert session.getState() == GameState.ROUND_OVER : "长按射击键不应跳过结算";
+                    assert session.getRoundNumber() == 1;
+                    listener.keyReleased(arenaKeyEvent(canvas, KeyEvent.KEY_RELEASED, KeyEvent.VK_ENTER));
+                    listener.keyPressed(arenaKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_ENTER));
+                    assert session.getState() == GameState.PLAYING : "松开后重新按下 Enter 应开始下一回合";
+                    assert session.getRoundNumber() == 2;
+                } finally {
+                    canvas.shutdown();
+                }
+            });
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("等待画布测试时被中断", exception);
+        } catch (InvocationTargetException exception) {
+            throw new AssertionError("画布测试失败", exception.getCause());
+        }
+    }
+
+    /**
+     * 构造交给画布键盘监听器的按键事件。
+     *
+     * @param canvas 事件来源画布
+     * @param eventType 按下或松开的事件类型
+     * @param keyCode 按键编码
+     * @return 构造的键盘事件
+     */
+    private static KeyEvent arenaKeyEvent(ArenaCanvas canvas, int eventType, int keyCode) {
+        return new KeyEvent(canvas, eventType, 0L, 0, keyCode, KeyEvent.CHAR_UNDEFINED);
+    }
+
+    /**
+     * 读取画布内部状态，供回归测试控制计时与检查战斗输入。
+     *
+     * @param canvas 待检查的画布
+     * @param fieldName 字段名
+     * @param fieldType 字段类型
+     * @param <T> 字段值类型
+     * @return 指定字段的值
+     * @throws AssertionError 如果无法读取指定字段
+     */
+    private static <T> T readCanvasField(ArenaCanvas canvas, String fieldName, Class<T> fieldType) {
+        try {
+            Field field = ArenaCanvas.class.getDeclaredField(fieldName);
+            field.setAccessible(true);
+            return fieldType.cast(field.get(canvas));
+        } catch (ReflectiveOperationException exception) {
+            throw new AssertionError("无法读取画布字段 " + fieldName, exception);
+        }
     }
 
     /**
