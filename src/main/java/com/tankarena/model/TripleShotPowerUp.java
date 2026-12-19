@@ -7,7 +7,7 @@ import com.tankarena.math.Vector2D;
 import java.util.Objects;
 
 /**
- * 【补齐说明】本类由 AI 助手按 M2 契约补齐，表示补充三连发散射弹药的增益道具。
+ * 补充三连发散射弹药的增益道具。
  */
 public final class TripleShotPowerUp extends PowerUp {
 

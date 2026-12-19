@@ -39,7 +39,7 @@ import java.awt.event.WindowEvent;
 import java.util.List;
 
 /**
- * 【补齐说明】本类由 AI 助手按 M1 联调需求补齐，是整个 Swing 应用的主窗口与界面导航中心：
+ * Swing 应用的主窗口与界面导航中心，
  * 负责在主菜单、战前部署、战术手册、战绩排行榜和战斗画面之间切换，
  * 并根据玩家选择创建对应对局规则、加载地图与启动 {@link ArenaCanvas}。
  */

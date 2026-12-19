@@ -7,7 +7,7 @@ import com.tankarena.math.Vector2D;
 import java.util.Objects;
 
 /**
- * 【补齐说明】本类由 AI 助手按 M2 契约补齐，表示临时提升移动速度的增益道具。
+ * 临时提升移动速度的增益道具。
  */
 public final class SpeedBoostPowerUp extends PowerUp {
 

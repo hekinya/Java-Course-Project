@@ -12,7 +12,7 @@
 | **M1：最小可玩跳弹原型** | `model` / `engine` / `PlayerController` + 简易战场渲染与跳弹 | **已完成 ✅**（引擎、多态道具、主窗口与入口已补齐） |
 | **M2：完整战斗与多态扩展** | 血量/三局两胜、2P 同屏、3 种多态道具、双阶段 `.txt` 地图 | **已完成 ✅**（成员 B 与引擎联调均已完成） |
 | **M3：人机 AI 与视听质感** | 3 档 `AiStrategy`、菜单/结算/排行榜 UI、合成音效、战绩读写 | **已完成 ✅**（AI/UI/存储已接入 `MainFrame`；音效按确认跳过） |
-| **M4：联调验收与答辩交付** | 压力测试、全仓库规范审计、JAR 打包、课设报告与答辩演示 | **部分完成**（联调已通，压力测试/规范审计/JAR 打包/报告待办） |
+| **M4：联调验收与答辩交付** | 压力测试、全仓库规范审计、修复与回归验证、JAR 打包、课设报告与答辩演示 | **部分完成（仓库内规范与缺陷修复已收尾）**。已完成全仓只读审计、双 Codex 四批修复与回归验证，并生成可执行 JAR；仍待 60 FPS 多 AI 压力测试、外部实机验收（含 JAR 双击试玩）、课设报告与答辩交付、合并至 `main`。 |
 
 ---
 
@@ -152,16 +152,32 @@
 ---
 
 ## 四、最近一次验证记录
-- **编译命令**：`.\scripts\build.ps1`（JDK 17，UTF-8）
-- **编译结果**：96 个主源码文件 + 4 个测试源码文件全部编译通过，退出码 `0`，零错误零警告。
-- **测试命令**：`java -ea -cp "out/main;out/test" com.tankarena.TestRunner`
-- **测试结果**：`EngineTests`、`AiMapTests`、`UiStorageTests` 全部断言通过，退出码 `0`。
+
+M4 全仓只读审计后，双 Codex 分四批完成修复与回归验证。
+
+1. 修复墙缝推出、同一步双反弹、反弹耗尽仍发事件和主循环暂停重入问题，补齐引擎测试与 Javadoc。
+2. 修复重开回合时计时未复位和按键连发误触，补齐对局与输入回归测试。
+3. 接入困难 AI 真实道具追踪，校准跳弹预判与引擎碰撞的一致性，加固地图和战绩校验。
+4. 规定 Shell 脚本使用 LF、PowerShell 脚本使用 CRLF，同步架构和进度文档，清理 7 处类或接口头部的开发备注。
+
+| 验证项 | Windows PowerShell 5.1 命令 | 结果 |
+| :--- | :--- | :--- |
+| 编译 | `.\scripts\build.ps1` | 使用 JDK 17 和 UTF-8 编译 96 个主源码文件、4 个测试源码文件，零错误、零警告 |
+| 单测 | `java -ea -cp "out/main;out/test" com.tankarena.TestRunner` | `EngineTests`、`AiMapTests`、`UiStorageTests` 全部通过 |
+| JAR 打包 | `.\scripts\package.ps1` | 生成 `out/tactical-tank-arena.jar`，已核对入口 `com.tankarena.TankArenaApplication` 和 4 张内置地图 |
+
+三项命令退出码均为 `0`。外部实机验收及 JAR 双击试玩待完成。
+
+### 历史验证记录
+
 - **离屏预览导出**：`java "-Djava.awt.headless=true" -cp out/main com.tankarena.ui.demo.UiScreensPreviewExporter <output-dir>` 成功导出 7 张 `960×648` PNG 验收图（含主菜单彩蛋与全部新增界面）。
 - **M1 联调验证（补充）**：`javac --release 17 -encoding UTF-8` 全量主源码编译通过；临时校验脚本验证直接命中/墙体跳弹/道具拾取/坦克贴墙滑动/固定步长调度/无头画布渲染；真实窗口冒烟验证主菜单进入 1v1 人机战斗与 `F11` 全屏↔还原均正常。
 
 ---
 
-## 五、PR #14 明确留到 M4 引擎联调的后续优化清单
+## 五、PR #14 留给 M4 联调的历史记录
+
+第三批已接入困难 AI 道具追踪，并校准跳弹预判与引擎碰撞的一致性。以下保留 PR #14 当时记录的联调议题。
 
 - **4px 离散采样擦角漏检**：M4 与成员 A `PhysicsEngine` / `CollisionResolver` 合流后，统一共享连续碰撞几何与法线口径；
 - **测试解析验证器的精确圆角模型**：M4 联调阶段可进一步对齐真实物理引擎圆角反弹精度；

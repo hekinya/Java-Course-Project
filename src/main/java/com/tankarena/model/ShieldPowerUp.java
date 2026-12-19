@@ -6,7 +6,7 @@ import com.tankarena.math.Vector2D;
 import java.util.Objects;
 
 /**
- * 【补齐说明】本类由 AI 助手按 M2 契约补齐，表示提供一层护盾的增益道具。
+ * 提供一层护盾的增益道具。
  */
 public final class ShieldPowerUp extends PowerUp {
 

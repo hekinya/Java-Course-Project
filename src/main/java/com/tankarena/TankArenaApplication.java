@@ -6,7 +6,7 @@ import javax.swing.JOptionPane;
 import javax.swing.SwingUtilities;
 
 /**
- * 【补齐说明】本类由 AI 助手按 M1 联调需求补齐，是 Tactical Tank Arena 的程序入口，
+ * Tactical Tank Arena 的程序入口。
  * 在 Swing 事件分发线程上创建并显示主窗口，启动失败时以对话框提示而不让进程静默崩溃。
  */
 public final class TankArenaApplication {

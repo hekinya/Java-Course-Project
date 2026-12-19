@@ -33,7 +33,7 @@
 | **对战模式** | 人机对战 + 双人同屏 | 支持 **1v1 人机**、**1v多 人机**（可切换简单/普通/困难 3 档 AI）与 **2P 双人同屏对战** |
 | **战场道具** | 3 种多态增益道具 | 对局中定时在空地刷出：**护盾 Shield**（额外抵挡 1 次伤害）、**加速 SpeedBoost**（短时间移速提升 45%）、**散射 TripleShot**（接下来数发炮弹呈扇形三发齐射） |
 | **多地图关卡** | 双阶段纯文本加载 | 优先读取外部 `resources/maps/*.txt`（免编译即可新增/修改地图），缺失时自动回退至 classpath / JAR 内置默认地图，确保双击 JAR 任意工作目录均可运行 |
-| **音效与体验** | 纯代码合成音效 + 快捷键 | 使用 JDK 自带 `javax.sound.sampled` 实时合成开炮、跳弹、命中、爆炸、拾取道具音效；支持 `P`/`ESC` 暂停、`M` 静音 |
+| **暂停与音效** | 暂停快捷键 | 支持 `P` / `ESC` 暂停。因机房无扬声器，`audio` 合成音效模块已按用户确认跳过。 |
 | **本地战绩存档** | 无外部数据库依赖 | 使用本地纯文本/CSV 文件存储历史对局战绩与胜率排行榜（按胜场、最快用时排序），通过 `ScoreRepository` 接口解耦 |
 
 ### 2.2 战场坐标系与地图格式契约
@@ -65,10 +65,11 @@
 
 ## 3. 技术栈选型与构建方式
 
-- **语言与运行环境**：**纯 JDK 17 + Swing / Java2D 矢量自绘** + **`javax.sound.sampled`** 实时合成音效 + **本地文件持久化**，**零第三方外部依赖**。
+- **语言与运行环境**为纯 JDK 17，使用 Swing / Java2D 矢量自绘和本地文件持久化，零第三方外部依赖。
+- 因机房无扬声器，原计划使用 `javax.sound.sampled` 的 `audio` 合成音效模块已按用户确认跳过。
 - **跨平台一键命令**（Linux/macOS 开发 + Windows 机房答辩）：
   - **Linux / macOS**：`./scripts/build.sh`、`./scripts/run.sh`、`./scripts/package.sh`；测试 `java -ea -cp out/main:out/test com.tankarena.TestRunner`
-  - **Windows PowerShell 5.1**：`.\scripts\build.ps1`、`.\scripts\run.ps1`、`.\scripts\package.ps1`；测试 `java -ea -cp out/main;out/test com.tankarena.TestRunner`
+  - **Windows PowerShell 5.1**：`.\scripts\build.ps1`、`.\scripts\run.ps1`、`.\scripts\package.ps1`；测试 `java -ea -cp "out/main;out/test" com.tankarena.TestRunner`
 
 ---
 
@@ -82,11 +83,18 @@
 flowchart TD
     subgraph UI["表现与交互层 (成员 C)"]
         Frame["MainFrame 主窗口"]
-        Menu["MenuPanel / ResultPanel 菜单与结算"]
-        Canvas["ArenaCanvas Java2D 60FPS渲染器"]
-        Hud["HudRenderer 底部状态栏与血条"]
+        Canvas["ArenaCanvas 战斗画布"]
         Input["KeyboardInput 翻译 KeyEvent 为 InputState"]
-        Audio["SoundSynthesizer 合成音效"]
+        Menu["ui.menu 主菜单"]
+        Setup["ui.setup 战前部署"]
+        Manual["ui.manual 操作手册"]
+        Leaderboard["ui.leaderboard 战绩排行榜"]
+        Overlay["ui.overlay 暂停与结算"]
+        Render["ui.render 渲染快照、战场与 HUD"]
+        Vfx["ui.vfx 战斗特效"]
+        Theme["ui.theme 色板与绘制工具"]
+        Demo["ui.demo 演示与预览导出"]
+        Audio["audio 合成音效（机房无扬声器，已按用户确认跳过）"]
     end
 
     subgraph App["控制与主循环层 (成员 A / B 协同)"]
@@ -118,21 +126,28 @@ flowchart TD
     Physics --> Entities
     AI --> World
     Physics --> Bus
-    Bus --> Audio
+    Bus --> Vfx
     Bus --> Canvas
     Canvas --> World
-    Canvas --> Hud
+    Canvas --> Render
+    Canvas --> Overlay
+    Render --> Theme
+    Demo --> Render
     Frame --> Menu
+    Frame --> Setup
+    Frame --> Manual
+    Frame --> Leaderboard
     Frame --> Canvas
-    Session --> MapLoader
-    Session --> Repo
+    Frame --> MapLoader
+    Frame --> Repo
+    Canvas --> Repo
     Domain --> Config
 ```
 
 ### 4.2 关键跨模块契约（与 `AGENTS.md` 对齐）
 
 1. **`ui` → `controller` 输入解耦**：`ui` 层负责将 Swing `KeyEvent` / 键位绑定翻译为纯 Java 的 `InputState` DTO（例如移动方向布尔标志与开火标志）后交给 `PlayerController`，`controller` 包绝不 `import java.awt.*` 或 `javax.swing.*`。
-2. **双阶段地图加载（Dual-Stage Map Loading）**：`TextMapLoader` 优先查找工作目录下的外部 `resources/maps/*.txt`，若不存在则自动回退至 classpath / JAR 内部打包的默认地图，确保双击 `tank-arena.jar` 在任意目录均可稳定运行。
+2. **双阶段地图加载（Dual-Stage Map Loading）**：`TextMapLoader` 优先查找工作目录下的外部 `resources/maps/*.txt`，若不存在则自动回退至 classpath / JAR 内部打包的默认地图，为从任意工作目录启动 `out/tactical-tank-arena.jar` 提供内置地图。
 3. **无冲突分模块测试组织**：单元测试按模块拆分为 `EngineTests`（成员 A）、`AiMapTests`（成员 B）、`UiStorageTests`（成员 C），`TestRunner` 仅负责依次调用这三个入口，最大限度减少并行合并冲突。
 
 ### 4.3 标准包目录与 3 人权属划分
@@ -162,10 +177,20 @@ Java-Course-Project/
     │   ├── map/                        # [成员 B] ArenaMap、MapLoader、TextMapLoader、MapParseException
     │   ├── match/                      # [成员 B] MatchSession、MatchRule、PowerUpSpawner
     │   ├── storage/                    # [成员 C] ScoreRecord、ScoreRepository、FileScoreRepository
-    │   ├── audio/                      # [成员 C] SoundEffect、SoundSynthesizer
-    │   └── ui/                         # [成员 C] MainFrame、MenuPanel、ArenaCanvas、ParticleEffect、LeaderboardPanel
+    │   └── ui/                         # [成员 C] MainFrame、ArenaCanvas、KeyboardInput、BattleNavigationListener
+    │       ├── theme/                  # ArenaTheme 色板与绘制工具
+    │       ├── vfx/                    # VisualEffectManager、EffectBurst、SpringValue
+    │       ├── render/                 # ArenaRenderSnapshot、ArenaSceneRenderer、HudRenderer 等
+    │       ├── menu/                   # PersonaMenuPanel 主菜单与美术组件
+    │       ├── overlay/                # PauseOverlayRenderer、ResultOverlayRenderer
+    │       ├── leaderboard/            # LeaderboardPanel 战绩排行榜
+    │       ├── manual/                 # ControlsManualPanel 操作手册
+    │       ├── setup/                  # BattleSetupPanel 战前部署与地图预览
+    │       └── demo/                   # 美术和菜单演示、UiScreensPreviewExporter
     └── test/java/com/tankarena/        # TestRunner + EngineTests / AiMapTests / UiStorageTests
 ```
+
+因机房无扬声器，`audio/` 合成音效模块已按用户确认跳过，当前源码目录中没有该包。
 
 ---
 
@@ -299,7 +324,7 @@ classDiagram
 | **抽象类与继承** | `GameEntity` 抽取坦克、炮弹、道具共有位置/存活状态与生命周期 | 消除重复代码，方便 `GameWorld` 统一管理所有实体 |
 | **多态（Polymorphism）** | 3 种道具继承 `PowerUp`，拾取时直接调用 `powerUp.applyTo(tank)`，无需 `if-else` 判断类型 | 新增第 4 种道具只需加一个子类，满足开闭原则（OCP） |
 | **接口与策略模式** | `TankController` 统一真人与人机操控；`AiStrategy` 运行时切换简单/普通/困难 AI | 同一辆 `Tank` 既能给 P1、P2 玩也能给 AI 操控，代码复用度极高 |
-| **观察者 / 事件回调** | `PhysicsEngine` 触发 `BulletBouncedEvent` / `TankDestroyedEvent`，UI 与音效各自订阅 | 逻辑层零耦合，物理计算里不需要写一行画图或播音效代码 |
+| **观察者 / 事件回调** | `PhysicsEngine` 发布跳弹和击毁等领域事件，`VisualEffectManager` 通过 `GameEventBus` 订阅 | 物理引擎与 UI 特效解耦 |
 | **集合框架与遍历安全** | `ArrayList` 管理实体、`ArrayDeque` 维护炮弹历史拖尾点，采用安全清理避免并发修改异常 | 讲清 `ConcurrentModificationException` 避坑方案 |
 | **文件 I/O 与自定义异常** | `TextMapLoader` 双阶段解析 `.txt` 地图抛出 `MapParseException`；`FileScoreRepository` 持久化排行 | 展示 `Files` / `BufferedReader` 与规范异常捕获 |
 
@@ -334,7 +359,7 @@ classDiagram
 | :--- | :--- | :--- |
 | **成员 A（组长）** | `config`、`math`、`event`、`model`、`engine`、`controller` | 公共契约、实体继承体系、60FPS 主循环、玩家 8 方向控制、墙体防卡死滑动、炮弹跳弹物理与道具生效 |
 | **成员 B** | `ai`、`map`、`match`、`resources/maps/` | 4+ 张 `.txt` 战术地图与双阶段加载器、三档 `AiStrategy`、三局两胜 `MatchSession` 状态机与定时道具刷新 |
-| **成员 C** | `ui`、`audio`、`storage` | Swing 窗口与菜单/结算/排行榜、Java2D 暗色网格与发光跳弹渲染、合成音效、本地战绩读写 |
+| **成员 C** | `ui`、`storage` | Swing 窗口与菜单/结算/排行榜、Java2D 暗色网格与发光跳弹渲染、本地战绩读写 |
 
 ### 7.2 Git 分支协作流
 
@@ -362,5 +387,5 @@ flowchart LR
 | **M0：工程启航与接口契约** | 第 1 周 Day 1 | 完成双平台脚本、架构文档与公共接口契约（三人可立即并行开工） | JDK 编译/运行原理、`package`/`import`、类与接口、不可变对象 |
 | **M1：最小可玩跳弹原型** | 第 1 周 Day 2~4 | 网格战场上线！蓝红坦克 8 方向移动 + `J` 发射带霓虹拖尾的反弹炮弹 | 封装、`abstract` 抽象类与继承、`ArrayList`/`ArrayDeque`、Swing 定时循环与键盘监听 |
 | **M2：完整战斗与多态扩展** | 第 1 周 Day 5 ~ 第 2 周 Day 9 | 3 点血量/击毁、三局两胜、双人同屏（2P）、3 种多态道具、双阶段 `.txt` 多地图加载 | 多态与开闭原则、枚举 `enum`、文件 I/O、自定义异常与 `try-catch` |
-| **M3：人机 AI 与视听质感** | 第 2 周 Day 10 ~ 第 2 周 Day 14 | 简单/普通/困难 3 档 AI、主菜单/选图/结算/排行榜界面、合成音效与本地战绩读写 | 策略模式、有限状态机、观察者回调解耦、CSV/文本序列化 |
+| **M3：人机 AI 与视听质感** | 第 2 周 Day 10 ~ 第 2 周 Day 14 | 简单/普通/困难 3 档 AI、主菜单/选图/结算/排行榜界面、本地战绩读写（合成音效已按用户确认跳过） | 策略模式、有限状态机、观察者回调解耦、CSV/文本序列化 |
 | **M4：联调验收、规范审计与答辩** | 第 3 周 Day 15~21 | 压力测试与手感微调；全仓库检查无拼音命名 + 100% Javadoc；打 JAR 包；写报告与模拟答辩 | 重构规范、单元测试思维、JAR 打包与 JVM 启动原理 |

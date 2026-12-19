@@ -8,7 +8,7 @@ import java.util.HashSet;
 import java.util.Set;
 
 /**
- * 【补齐说明】本类由 AI 助手按 M1 契约补齐，负责把 Swing 键盘事件翻译为框架无关的
+ * 将 Swing 键盘事件翻译为框架无关的
  * {@link InputState} 快照：P1 使用 WASD 移动与 J 开火，P2 使用方向键移动与
  * Enter、小键盘 0、/、右 Shift 开火，从而让 controller 包继续与 AWT/Swing 解耦。
  */
