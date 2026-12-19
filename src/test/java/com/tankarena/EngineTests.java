@@ -8,7 +8,10 @@ import com.tankarena.controller.ControlCommand;
 import com.tankarena.controller.InputState;
 import com.tankarena.controller.PlayerController;
 import com.tankarena.controller.TankController;
+import com.tankarena.engine.CollisionResolver;
+import com.tankarena.engine.GameLoop;
 import com.tankarena.engine.GameWorld;
+import com.tankarena.engine.PhysicsEngine;
 import com.tankarena.event.GameEvent;
 import com.tankarena.event.GameEventBus;
 import com.tankarena.event.GameEventListener;
@@ -50,6 +53,13 @@ public final class EngineTests {
         testControllerAndWorldContracts();
         testWallStaticInvariantsAndCollision();
         testBulletEntityBounceTrailAndLifecycle();
+        testExhaustedBulletDoesNotPublishBounce();
+        testBulletDestroyedWhenWallPushOutFails();
+        testStraightWallSeamBouncesOnce();
+        testMuzzleInsideStraightWallSeam();
+        testMuzzleInsideInnerCorner();
+        testPerpendicularWallsReflectBothAxes();
+        testGameLoopStopsOnCallbackPause();
         testTankCombatTurretInterpolationAndLifecycle();
         testPowerUpBaseEntityContractAndLifecycle();
         System.out.println("[PASS] EngineTests 全部断言通过");
@@ -738,10 +748,178 @@ public final class EngineTests {
     }
 
     /**
+     * 验证反弹次数为零的炮弹撞墙销毁时不会发布反弹事件。
+     */
+    private static void testExhaustedBulletDoesNotPublishBounce() {
+        GameWorld world = new GameWorld();
+        List<GameEvent> events = new ArrayList<>();
+        world.getEventBus().subscribe(events::add);
+        world.addWall(new Wall("wall", new RectBounds(100, 100, 40, 40)));
+        Bullet bullet = new Bullet("bullet", "tank", Team.BLUE,
+                Vector2D.of(93, 120), Vector2D.of(420, 0), 0, GameConfig.BULLET_MAX_LIFETIME_SECONDS);
+        world.addBullet(bullet);
+
+        new PhysicsEngine(world).step(1.0 / 60);
+
+        assert !bullet.isActive() : "反弹次数耗尽时，炮弹撞墙应销毁";
+        assert bullet.getBounceCount() == 0 : "销毁不应计为反弹";
+        assert events.stream().noneMatch(event -> event.getType() == GameEventType.BULLET_BOUNCED)
+                : "销毁不应发布反弹事件";
+    }
+
+    /**
+     * 验证极端坐标下无法推出墙体时，炮弹销毁且不会记录或发布反弹。
+     */
+    private static void testBulletDestroyedWhenWallPushOutFails() {
+        RectBounds wall = new RectBounds(1e17, 1e17, 64, 64);
+        Vector2D position = Vector2D.of(1e17, 1e17 + 32);
+        double radius = 5.0;
+        List<RectBounds> walls = List.of(wall);
+        Vector2D candidate = CollisionResolver.pushOutOfWalls(position, radius, walls);
+        assert CollisionResolver.collidesWithAnyWall(candidate, radius, walls)
+                : "测试坐标下推出距离会被舍入，候选位置仍与墙体重叠";
+
+        GameWorld world = new GameWorld();
+        List<GameEvent> bounces = new ArrayList<>();
+        world.getEventBus().subscribe(GameEventType.BULLET_BOUNCED, bounces::add);
+        world.addWall(new Wall("wall", wall));
+        Bullet bullet = new Bullet("bullet", "tank", Team.BLUE, position, Vector2D.of(420, 0));
+        world.addBullet(bullet);
+
+        new PhysicsEngine(world).step(1.0 / 60.0);
+
+        assert !bullet.isActive() : "无法脱墙时应销毁炮弹";
+        assert bullet.getBounceCount() == 0 : "无法脱墙时不应计为反弹";
+        assert bounces.isEmpty() : "无法脱墙时不应发布反弹事件";
+    }
+
+    /**
+     * 验证炮弹撞击共面墙体接缝时只反弹一次，并沿主墙面法线推出。
+     */
+    private static void testStraightWallSeamBouncesOnce() {
+        Wall leftWall = new Wall("w1", new RectBounds(80, 80, 40, 40));
+        Wall rightWall = new Wall("w2", new RectBounds(120, 80, 40, 40));
+        for (List<Wall> walls : List.of(List.of(leftWall, rightWall), List.of(rightWall, leftWall))) {
+            GameWorld world = new GameWorld();
+            List<GameEvent> events = new ArrayList<>();
+            world.getEventBus().subscribe(GameEventType.BULLET_BOUNCED, events::add);
+            walls.forEach(world::addWall);
+            Bullet nearSeam = new Bullet("near-seam", "tank", Team.BLUE,
+                    Vector2D.of(122.5, 74.5), Vector2D.of(0, 420));
+            Bullet fartherFromSeam = new Bullet("farther-from-seam", "tank", Team.BLUE,
+                    Vector2D.of(123.5, 74.5), Vector2D.of(0, 420));
+            world.addBullet(nearSeam);
+            world.addBullet(fartherFromSeam);
+
+            new PhysicsEngine(world).step(1.0 / 60);
+
+            for (Bullet bullet : List.of(nearSeam, fartherFromSeam)) {
+                assert bullet.isActive() : "直墙接缝反弹后炮弹应保持存活";
+                assert bullet.getBounceCount() == 1 : "撞击直墙接缝应只计一次反弹";
+                assert bullet.getVelocity().getY() < 0 : "炮弹应向上反弹";
+                assert world.getWallBounds().stream()
+                        .noneMatch(wall -> wall.intersectsCircle(bullet.getPosition(), bullet.getRadius()))
+                        : "反弹后的炮弹应离开所有墙体";
+            }
+            assert Math.abs(nearSeam.getPosition().getX() - 122.5) < EPSILON : "直墙接缝不应将炮弹横向推出";
+            assert Math.abs(fartherFromSeam.getPosition().getX() - 123.5) < EPSILON : "直墙接缝不应将炮弹横向推出";
+            assert events.size() == 2 : "两颗炮弹各反弹一次应共发布两个事件";
+        }
+    }
+
+    /**
+     * 验证炮口位于直墙内部接缝时能从外侧出膛，并在首个固定步内安全反弹。
+     */
+    private static void testMuzzleInsideStraightWallSeam() {
+        RectBounds leftWall = new RectBounds(80.0, 80.0, 40.0, 40.0);
+        RectBounds rightWall = new RectBounds(120.0, 80.0, 40.0, 40.0);
+        Vector2D muzzle = Vector2D.of(120.0, 85.89081818461976);
+        double radius = 5.0;
+        Vector2D velocity = Vector2D.of(41.79156198881955, 417.9156198881955);
+
+        for (List<RectBounds> walls : List.of(List.of(leftWall, rightWall), List.of(rightWall, leftWall))) {
+            Vector2D spawn = CollisionResolver.pushOutOfWalls(muzzle, radius, walls);
+            assert !CollisionResolver.collidesWithAnyWall(spawn, radius, walls) : "出膛位置必须脱离两堵墙";
+            assert Math.abs(spawn.getX() - muzzle.getX()) < EPSILON && spawn.getY() < 75.0
+                    : "炮口应沿最近的共面外边缘向上推出";
+
+            GameWorld world = new GameWorld();
+            world.addWall(new Wall("w1", walls.get(0)));
+            world.addWall(new Wall("w2", walls.get(1)));
+            Bullet bullet = new Bullet("bullet", "tank", Team.BLUE, spawn, velocity);
+            world.addBullet(bullet);
+
+            new PhysicsEngine(world).step(1.0 / 60.0);
+
+            assert !CollisionResolver.collidesWithAnyWall(bullet.getPosition(), radius, walls)
+                    : "推进后炮弹必须脱离两堵墙";
+            assert bullet.getBounceCount() <= 1 : "首个固定步内最多反弹一次";
+        }
+    }
+
+    /**
+     * 验证内拐角的炮口同时与两面墙重叠时，能沿双轴推出到邻近空地。
+     */
+    private static void testMuzzleInsideInnerCorner() {
+        List<RectBounds> walls = List.of(
+                new RectBounds(100.0, 60.0, 40.0, 40.0),
+                new RectBounds(60.0, 100.0, 80.0, 40.0));
+        Vector2D muzzle = Vector2D.of(98.0, 98.0);
+        double radius = 5.0;
+
+        assert walls.stream().allMatch(wall -> wall.intersectsCircle(muzzle, radius))
+                : "炮口应同时与两面墙重叠";
+        Vector2D spawn = CollisionResolver.pushOutOfWalls(muzzle, radius, walls);
+        assert !CollisionResolver.collidesWithAnyWall(spawn, radius, walls) : "推出后应脱离两面墙";
+        assert spawn.getX() < 95.0 && spawn.getY() < 95.0 && muzzle.distanceTo(spawn) < 5.0
+                : "炮口应推出到相邻的内拐角空地";
+    }
+
+    /**
+     * 验证同一子步撞击互相垂直的墙面时同时翻转两个速度分量。
+     */
+    private static void testPerpendicularWallsReflectBothAxes() {
+        GameWorld world = new GameWorld();
+        world.addWall(new Wall("vertical-wall", new RectBounds(100, 60, 40, 40)));
+        world.addWall(new Wall("horizontal-wall", new RectBounds(60, 100, 80, 40)));
+        Bullet bullet = new Bullet("bullet", "tank", Team.BLUE,
+                Vector2D.of(94, 94), Vector2D.of(420, 420));
+        world.addBullet(bullet);
+
+        new PhysicsEngine(world).step(1.0 / 60);
+
+        assert bullet.getBounceCount() == 1 : "同时撞击两面墙应计为一次拐角反弹";
+        assert bullet.getVelocity().equals(Vector2D.of(-420, -420)) : "拐角反弹应同时翻转两个速度分量";
+        assert world.getWallBounds().stream()
+                .noneMatch(wall -> wall.intersectsCircle(bullet.getPosition(), bullet.getRadius()))
+                : "拐角反弹后的炮弹应离开两个墙面";
+    }
+
+    /**
+     * 验证固定步回调暂停主循环后，本帧立即停止剩余步进。
+     */
+    private static void testGameLoopStopsOnCallbackPause() {
+        GameLoop loop = new GameLoop();
+        loop.start();
+        loop.advance(0L, deltaSeconds -> { });
+
+        int steps = loop.advance(100_000_000L, deltaSeconds -> loop.pause());
+
+        assert steps == 1 : "暂停本帧应只执行一个固定步";
+        assert !loop.isRunning() : "回调执行后主循环应暂停";
+    }
+
+    /**
      * 验证抽象道具基类 {@link PowerUp} 的多态契约、悬浮相位推进与防溢出、销毁后惰性不变量及非法参数拦截。
      */
     private static void testPowerUpBaseEntityContractAndLifecycle() {
         PowerUp stubPowerUp = new PowerUp("powerup-1", PowerUpType.SHIELD, Vector2D.of(320.0, 240.0)) {
+            /**
+             * 为目标坦克增加一次护盾充能。
+             *
+             * @param tank 接收护盾的坦克
+             * @throws NullPointerException 如果目标坦克为空
+             */
             @Override
             public void applyTo(Tank tank) {
                 Objects.requireNonNull(tank, "目标坦克不能为空");
@@ -841,6 +1019,11 @@ public final class EngineTests {
         boolean caughtNullType = false;
         try {
             new PowerUp("p-null", null, Vector2D.of(10.0, 10.0)) {
+                /**
+                 * 提供空的道具效果以测试构造参数校验。
+                 *
+                 * @param tank 道具的目标坦克
+                 */
                 @Override
                 public void applyTo(Tank tank) {
                 }
@@ -853,6 +1036,11 @@ public final class EngineTests {
         boolean caughtBlankId = false;
         try {
             new PowerUp("  ", PowerUpType.SHIELD, Vector2D.of(10.0, 10.0)) {
+                /**
+                 * 提供空的道具效果以测试构造参数校验。
+                 *
+                 * @param tank 道具的目标坦克
+                 */
                 @Override
                 public void applyTo(Tank tank) {
                 }
@@ -865,6 +1053,11 @@ public final class EngineTests {
         boolean caughtNullPos = false;
         try {
             new PowerUp("p-null-pos", PowerUpType.SHIELD, null) {
+                /**
+                 * 提供空的道具效果以测试构造参数校验。
+                 *
+                 * @param tank 道具的目标坦克
+                 */
                 @Override
                 public void applyTo(Tank tank) {
                 }
@@ -881,6 +1074,11 @@ public final class EngineTests {
             boolean caughtBadPos = false;
             try {
                 new PowerUp("p-bad-pos", PowerUpType.SHIELD, badPos) {
+                    /**
+                     * 提供空的道具效果以测试构造参数校验。
+                     *
+                     * @param tank 道具的目标坦克
+                     */
                     @Override
                     public void applyTo(Tank tank) {
                     }

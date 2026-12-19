@@ -14,9 +14,7 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * 【补齐说明】本类由 AI 助手按 M1 引擎需求补齐，负责按固定步长推进战场物理：
- * 坦克控制与墙体滑动、开火生成炮弹、炮弹子步进与镜面跳弹、炮弹命中坦克、道具拾取，
- * 并通过 {@code GameEventBus} 发布开火、反弹、受击、击毁与拾取领域事件。
+ * 按固定步长推进坦克移动、开火、炮弹碰撞与道具拾取，并通过事件总线发布战场事件。
  */
 public final class PhysicsEngine {
 
@@ -93,10 +91,15 @@ public final class PhysicsEngine {
      */
     private void fireFrom(Tank tank) {
         List<Bullet> firedBullets = tank.fire();
+        List<RectBounds> wallBounds = world.getWallBounds();
         for (Bullet bullet : firedBullets) {
-            // 贴墙开火时炮口可能落在墙体内部，先算出安全出膛坐标；已销毁的炮弹跳过。
+            // 贴墙开火时先修正出膛坐标，无法脱墙则销毁炮弹。
             Vector2D safePosition = CollisionResolver.pushOutOfWalls(
-                    bullet.getPosition(), bullet.getRadius(), world.getWallBounds());
+                    bullet.getPosition(), bullet.getRadius(), wallBounds);
+            if (CollisionResolver.collidesWithAnyWall(safePosition, bullet.getRadius(), wallBounds)) {
+                bullet.destroy();
+                continue;
+            }
             bullet.resetSpawnPosition(safePosition);
             world.addBullet(bullet);
             world.getEventBus().publish(
@@ -135,36 +138,69 @@ public final class PhysicsEngine {
     }
 
     /**
-     * 检测并处理单颗炮弹与所有墙体的镜面跳弹，按接触法线选择水平、竖直或 45 度墙角反射。
+     * 汇总炮弹在当前子步的墙体接触，推出重叠位置并按主碰撞面或双面墙角反射一次。
      *
      * @param bullet 待检测炮弹
      * @param wallBounds 墙体边界列表
      */
     private void resolveWallBounces(Bullet bullet, List<RectBounds> wallBounds) {
+        Vector2D position = bullet.getPosition();
+        Vector2D velocity = bullet.getVelocity();
+        double radius = bullet.getRadius();
+        Vector2D primaryNormal = null;
+        Vector2D correctedPosition = position;
+        double deepestPenetration = -1.0;
+        boolean overlapping = false;
+        boolean hitsVerticalFace = false;
+        boolean hitsHorizontalFace = false;
+
         for (RectBounds wall : wallBounds) {
-            if (!bullet.isActive()) {
-                return;
-            }
-            if (!wall.intersectsCircle(bullet.getPosition(), bullet.getRadius())) {
+            if (!wall.intersectsCircle(position, radius)) {
                 continue;
             }
-            Vector2D normal = CollisionResolver.collisionNormal(bullet.getPosition(), wall);
-            Vector2D correctedPosition = CollisionResolver.depenetrate(
-                    bullet.getPosition(), bullet.getRadius(), wall);
-            bullet.setPosition(correctedPosition);
-            // 法向速度已指向墙外时说明正在离开墙面，只需推出穿透而不再重复反弹。
-            if (bullet.getVelocity().dot(normal) >= 0.0) {
+            overlapping = true;
+            Vector2D normal = CollisionResolver.collisionNormal(position, wall);
+            if (velocity.dot(normal) >= 0.0) {
                 continue;
             }
-            double absNormalX = Math.abs(normal.getX());
-            double absNormalY = Math.abs(normal.getY());
-            if (absNormalX > absNormalY) {
-                bullet.bounceX();
-            } else if (absNormalY > absNormalX) {
-                bullet.bounceY();
-            } else {
-                bullet.bounceCorner();
+
+            // 仅用轴对齐的墙面法线识别双面拐角，避免把直墙接缝的斜法线当作第二个墙面。
+            hitsVerticalFace |= normal.getY() == 0.0;
+            hitsHorizontalFace |= normal.getX() == 0.0;
+            Vector2D candidatePosition = CollisionResolver.depenetrate(position, radius, wall);
+            // 推出距离包含相同的安全净距，可直接比较各接触面的穿透程度。
+            double pushDistance = position.distanceTo(candidatePosition);
+            if (pushDistance > deepestPenetration) {
+                deepestPenetration = pushDistance;
+                primaryNormal = normal;
+                correctedPosition = candidatePosition;
             }
+        }
+
+        if (!overlapping) {
+            return;
+        }
+        Vector2D safePosition = CollisionResolver.pushOutOfWalls(correctedPosition, radius, wallBounds);
+        if (CollisionResolver.collidesWithAnyWall(safePosition, radius, wallBounds)) {
+            bullet.destroy();
+            return;
+        }
+        bullet.setPosition(safePosition);
+        if (primaryNormal == null) {
+            return;
+        }
+
+        double absNormalX = Math.abs(primaryNormal.getX());
+        double absNormalY = Math.abs(primaryNormal.getY());
+        boolean bounced;
+        if ((hitsVerticalFace && hitsHorizontalFace) || absNormalX == absNormalY) {
+            bounced = bullet.bounceCorner();
+        } else if (absNormalX > absNormalY) {
+            bounced = bullet.bounceX();
+        } else {
+            bounced = bullet.bounceY();
+        }
+        if (bounced) {
             world.getEventBus().publish(
                     GameEvent.bulletBounced(bullet.getPosition(), bullet.getTeam(), bullet.getId()));
         }

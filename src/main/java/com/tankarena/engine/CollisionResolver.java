@@ -3,12 +3,12 @@ package com.tankarena.engine;
 import com.tankarena.math.RectBounds;
 import com.tankarena.math.Vector2D;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
 /**
- * 【补齐说明】本类由 AI 助手按 M1 引擎需求补齐，集中提供圆与轴对齐墙体的碰撞检测、
- * 法线计算、穿透修正以及坦克分轴滑动等纯几何工具方法，不依赖任何 Swing/AWT 类。
+ * 提供圆形与轴对齐墙体的碰撞检测、法线计算、穿透修正和坦克贴墙滑动。
  */
 public final class CollisionResolver {
 
@@ -17,9 +17,6 @@ public final class CollisionResolver {
 
     /** 推出墙体后额外保留的安全净距，防止下一帧再次判定为相切碰撞。 */
     private static final double PUSH_OUT_MARGIN = 1e-6;
-
-    /** 将圆形推出墙体时的最大迭代次数，用于处理多个相邻墙体的情况。 */
-    private static final int MAX_PUSH_OUT_ITERATIONS = 4;
 
     /**
      * 私有构造方法，禁止外部实例化几何工具类。
@@ -177,12 +174,12 @@ public final class CollisionResolver {
     }
 
     /**
-     * 把圆形从所有相交墙体中逐轮推出，用于处理贴墙生成炮弹或相邻墙体夹角的穿透修正。
+     * 从相交墙体的外侧推出候选点中，选取离原圆心最近且脱离所有墙体的位置。
      *
      * @param center 圆心坐标，不能为空
      * @param radius 圆形半径，必须为非负有限数值
      * @param walls 墙体边界列表，不能为空
-     * @return 修正后的圆心坐标
+     * @return 修正后的圆心坐标；无需修正或无有限安全候选时返回原圆心
      * @throws NullPointerException 如果圆心或墙体列表为 {@code null}
      * @throws IllegalArgumentException 如果半径为负数或非有限数值
      */
@@ -192,19 +189,82 @@ public final class CollisionResolver {
         if (!Double.isFinite(radius) || radius < 0.0) {
             throw new IllegalArgumentException("圆形半径必须为非负有限数值");
         }
-        Vector2D corrected = center;
-        for (int iteration = 0; iteration < MAX_PUSH_OUT_ITERATIONS; iteration++) {
-            boolean moved = false;
-            for (RectBounds wall : walls) {
-                if (wall.intersectsCircle(corrected, radius)) {
-                    corrected = depenetrate(corrected, radius, wall);
-                    moved = true;
-                }
-            }
-            if (!moved) {
-                break;
+        if (!collidesWithAnyWall(center, radius, walls)) {
+            return center;
+        }
+
+        double clearance = radius + PUSH_OUT_MARGIN;
+        List<Vector2D> sideExits = new ArrayList<>();
+        Vector2D nearest = null;
+        for (RectBounds wall : walls) {
+            if (wall.intersectsCircle(center, radius)) {
+                sideExits.addAll(sideExitPositions(center, clearance, wall));
+                nearest = nearerSafePosition(center, depenetrate(center, radius, wall), nearest, radius, walls);
             }
         }
-        return corrected;
+        for (Vector2D exit : sideExits) {
+            nearest = nearerSafePosition(center, exit, nearest, radius, walls);
+        }
+
+        // 内拐角需要同时越过两条边，组合横向和纵向推出位置后再检查所有墙体。
+        for (Vector2D horizontalExit : sideExits) {
+            if (horizontalExit.getX() == center.getX()) {
+                continue;
+            }
+            for (Vector2D verticalExit : sideExits) {
+                if (verticalExit.getY() != center.getY()) {
+                    Vector2D cornerExit = Vector2D.of(horizontalExit.getX(), verticalExit.getY());
+                    nearest = nearerSafePosition(center, cornerExit, nearest, radius, walls);
+                }
+            }
+        }
+
+        // 若相邻墙体封住了局部出口，继续检查更远的墙边，直到有候选完全脱墙。
+        if (nearest == null) {
+            for (RectBounds wall : walls) {
+                for (Vector2D exit : sideExitPositions(center, clearance, wall)) {
+                    nearest = nearerSafePosition(center, exit, nearest, radius, walls);
+                }
+            }
+        }
+        return nearest == null ? center : nearest;
+    }
+
+    /**
+     * 生成沿横轴或纵轴移到四条墙边外侧的候选圆心。
+     *
+     * @param center 原圆心坐标
+     * @param clearance 墙边到候选圆心的距离，包含半径和安全净距
+     * @param wall 提供四条边的墙体
+     * @return 左、右、上、下四个候选坐标
+     */
+    private static List<Vector2D> sideExitPositions(Vector2D center, double clearance, RectBounds wall) {
+        return List.of(
+                Vector2D.of(wall.getMinX() - clearance, center.getY()),
+                Vector2D.of(wall.getMaxX() + clearance, center.getY()),
+                Vector2D.of(center.getX(), wall.getMinY() - clearance),
+                Vector2D.of(center.getX(), wall.getMaxY() + clearance));
+    }
+
+    /**
+     * 候选点脱离所有墙体且离原圆心更近时，采用该候选点。
+     *
+     * @param center 原圆心坐标
+     * @param candidate 待检查的候选点
+     * @param nearest 已找到的最近安全点，尚未找到时为空
+     * @param radius 圆形半径
+     * @param walls 所有墙体的边界
+     * @return 当前最近的安全点，尚未找到时返回空
+     */
+    private static Vector2D nearerSafePosition(
+            Vector2D center, Vector2D candidate, Vector2D nearest, double radius, List<RectBounds> walls
+    ) {
+        double distance = center.distanceTo(candidate);
+        if (Double.isFinite(distance)
+                && (nearest == null || distance < center.distanceTo(nearest))
+                && !collidesWithAnyWall(candidate, radius, walls)) {
+            return candidate;
+        }
+        return nearest;
     }
 }

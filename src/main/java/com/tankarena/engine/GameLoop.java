@@ -5,9 +5,7 @@ import com.tankarena.config.GameConfig;
 import java.util.Objects;
 
 /**
- * 【补齐说明】本类由 AI 助手按 M1 引擎需求补齐，提供与图形框架无关的固定步长主循环调度器。
- * 调用方（界面层由 Swing 定时器驱动）每帧把当前单调时钟纳秒值传入 {@link #advance(long, UpdateListener)}，
- * 由本类根据 {@link GameConfig#FIXED_TIME_STEP} 累加并回调零到多个固定物理步，保证 60Hz 定步长更新。
+ * 根据调用方传入的单调时钟累计经过时间，按固定时间步长调度游戏更新。
  */
 public final class GameLoop {
 
@@ -85,7 +83,7 @@ public final class GameLoop {
     }
 
     /**
-     * 推进一步主循环：根据两次调用的纳秒差累加时间，并按固定步长连续回调更新监听器。
+     * 根据纳秒差累加时间，按固定步长回调更新监听器，监听器暂停主循环时结束本帧步进。
      *
      * @param nowNanos 当前单调时钟纳秒值
      * @param listener 固定步长更新监听器，不能为空
@@ -115,7 +113,7 @@ public final class GameLoop {
         accumulatorSeconds += elapsedSeconds;
 
         int steps = 0;
-        while (accumulatorSeconds >= GameConfig.FIXED_TIME_STEP) {
+        while (running && accumulatorSeconds >= GameConfig.FIXED_TIME_STEP) {
             listener.onFixedStep(GameConfig.FIXED_TIME_STEP);
             accumulatorSeconds -= GameConfig.FIXED_TIME_STEP;
             fixedStepCount++;
