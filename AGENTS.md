@@ -1,5 +1,7 @@
 # AGENTS.md
 
+> If you made some changes.Before your PR,pls edit the [``PROGRESS.md``](./docs/PROGRESS.md),too.
+> 
 Instructions for AI coding agents working in this repository (`Tactical Tank Arena`, Java 17 Swing/Java2D).
 For human-oriented project overview and gameplay details, see `README.md`.
 
