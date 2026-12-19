@@ -56,7 +56,7 @@ public final class ArenaMap {
      * @param columns 网格列数，必须大于零
      * @param rows 网格行数，必须大于零
      * @param tileSize 单个瓦片像素边长，必须大于零
-     * @param gridRows 字符网格行列表，不能为空
+     * @param gridRows 字符网格行列表，必须恰有指定行数，每行非空引用且长度等于列数
      * @param wallBounds 墙体边界列表，不能为空
      * @param playerOneSpawn 玩家 1 出生点坐标，不能为空
      * @param playerTwoSpawn 玩家 2 / 主敌人出生点坐标，不能为空
@@ -64,7 +64,7 @@ public final class ArenaMap {
      * @param powerUpSpawns 道具推荐刷新点列表，不能为空
      * @param openFloorCenters 可通行空地中心点列表，不能为空
      * @throws NullPointerException 如果任一对象参数为 {@code null}
-     * @throws IllegalArgumentException 如果列数、行数或瓦片尺寸不大于零
+     * @throws IllegalArgumentException 如果列数、行数或瓦片尺寸不大于零，或字符网格的行数、列宽不符或包含空引用行
      */
     public ArenaMap(
             String mapId,
@@ -83,12 +83,21 @@ public final class ArenaMap {
         if (columns <= 0 || rows <= 0 || tileSize <= 0) {
             throw new IllegalArgumentException("地图列数、行数与瓦片尺寸必须大于零");
         }
+        Objects.requireNonNull(gridRows, "字符网格不能为空");
+        if (gridRows.size() != rows) {
+            throw new IllegalArgumentException("字符网格行数必须等于地图行数");
+        }
+        for (String row : gridRows) {
+            if (row == null || row.length() != columns) {
+                throw new IllegalArgumentException("字符网格每行必须存在且长度等于地图列数");
+            }
+        }
         this.mapId = Objects.requireNonNull(mapId, "地图标识不能为空");
         this.displayName = Objects.requireNonNull(displayName, "地图展示名称不能为空");
         this.columns = columns;
         this.rows = rows;
         this.tileSize = tileSize;
-        this.gridRows = List.copyOf(Objects.requireNonNull(gridRows, "字符网格不能为空"));
+        this.gridRows = List.copyOf(gridRows);
         this.wallBounds = List.copyOf(Objects.requireNonNull(wallBounds, "墙体边界列表不能为空"));
         this.playerOneSpawn = Objects.requireNonNull(playerOneSpawn, "玩家 1 出生点不能为空");
         this.playerTwoSpawn = Objects.requireNonNull(playerTwoSpawn, "玩家 2 出生点不能为空");

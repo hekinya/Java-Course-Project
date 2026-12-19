@@ -6,6 +6,7 @@ import com.tankarena.controller.ControlCommand;
 import com.tankarena.engine.GameWorld;
 import com.tankarena.map.ArenaMap;
 import com.tankarena.math.Vector2D;
+import com.tankarena.model.PowerUp;
 import com.tankarena.model.Tank;
 
 import java.util.HashMap;
@@ -22,8 +23,7 @@ import java.util.OptionalDouble;
  * 1. 使用 24×15 网格 BFS 寻路稳定绕障追击，杜绝柱体两侧振荡；
  * 2. 有清晰直线视野且炮塔对准后快速精准射击；
  * 3. 直线视野被掩体遮挡时，按节流间隔缓存并执行 1 次反弹射线预判，找到精确跳弹角后打出拐角跳弹；
- * 4. 巡逻附近推荐补给点时带访问冷却与邻近点群联动冷却（离开刷新净距区），防止在相邻 {@code P} 点间永久往返并堵死道具刷新。
- *    待成员 A 在 {@code GameWorld} 接入真实 {@code PowerUp} 实体后，可将补给巡逻直接切换为追踪场上现存道具。
+ * 4. 优先锁定附近最近的可达存活道具，保持追踪直至失效或停滞；无合适道具时巡查带联动冷却的 {@code P} 点或追击敌方。
  */
 public final class HardAiStrategy implements AiStrategy {
 
@@ -36,7 +36,7 @@ public final class HardAiStrategy implements AiStrategy {
     /** 前向障碍探测距离（像素）。 */
     private static final double WALL_PROBE_DISTANCE = GameConfig.TILE_SIZE * 0.55;
 
-    /** 主动巡查附近道具刷新点的感知半径（像素）。 */
+    /** 主动追踪道具和巡查刷新点的感知半径（像素）。 */
     private static final double POWER_UP_CONTEST_RADIUS = 180.0;
 
     /** 判定已到达某补给刷新点的距离阈值（像素）。 */
@@ -51,7 +51,7 @@ public final class HardAiStrategy implements AiStrategy {
     /** 跳弹射线重扫描节流间隔（秒），冷却期间复用缓存角度（含无解结果）避免 60FPS 全量扫描开销。 */
     private static final double RICOCHET_SCAN_INTERVAL_SECONDS = 0.15;
 
-    /** 锁定补给点连续无明显接近时的最长超时时间（秒），防止异常障碍下永久锁死。 */
+    /** 锁定补给目标后连续无明显接近的最长时间（秒）。 */
     private static final double SUPPLY_STALL_TIMEOUT_SECONDS = 2.5;
 
     /** 当前对局使用的战术地图。 */
@@ -60,7 +60,13 @@ public final class HardAiStrategy implements AiStrategy {
     /** 已巡查过的补给刷新点冷却映射表（坐标 -> 剩余冷却秒数）。 */
     private final Map<Vector2D, Double> visitedSupplyCooldowns;
 
-    /** 当前锁定的补给巡查目标（引入目标滞回，到达前不频繁切点）。 */
+    /** 因追踪停滞而暂时跳过的场上道具及其剩余冷却秒数。 */
+    private final Map<PowerUp, Double> stalledPowerUpCooldowns = new HashMap<>();
+
+    /** 当前锁定的真实道具，巡查静态刷新点时为空。 */
+    private PowerUp lockedPowerUp;
+
+    /** 当前锁定的补给目标坐标，用于真实道具追踪和静态刷新点巡查。 */
     private Vector2D lockedSupplyTarget;
 
     /** 锁定当前补给点后记录到的最近距离（用于检测无进展超时解锁）。 */
@@ -123,7 +129,8 @@ public final class HardAiStrategy implements AiStrategy {
 
         fireCooldownSeconds = Math.max(0.0, fireCooldownSeconds - deltaSeconds);
         ricochetScanCooldownSeconds = Math.max(0.0, ricochetScanCooldownSeconds - deltaSeconds);
-        decaySupplyCooldowns(deltaSeconds);
+        decaySupplyCooldowns(visitedSupplyCooldowns, deltaSeconds);
+        decaySupplyCooldowns(stalledPowerUpCooldowns, deltaSeconds);
 
         Optional<Tank> enemyOpt = AiTactics.findNearestEnemy(self, world);
         if (enemyOpt.isEmpty()) {
@@ -140,7 +147,7 @@ public final class HardAiStrategy implements AiStrategy {
             ricochetScanCooldownSeconds = 0.0;
         }
 
-        Vector2D moveTarget = selectTacticalMoveTarget(selfPos, enemyPos, deltaSeconds);
+        Vector2D moveTarget = selectTacticalMoveTarget(selfPos, enemyPos, world.getPowerUps(), deltaSeconds);
         Direction moveDirection = AiTactics.choosePathDirection(map, selfPos, moveTarget, WALL_PROBE_DISTANCE);
 
         // 优先尝试满足炮弹半径净空的直线精准射击。
@@ -191,17 +198,19 @@ public final class HardAiStrategy implements AiStrategy {
     }
 
     /**
-     * 递减全部补给刷新点的访问冷却，到期后移出冷却表。
+     * 递减补给目标的冷却，到期后移出冷却表。
      *
+     * @param <T> 补给目标的键类型
+     * @param cooldowns 补给目标冷却表
      * @param deltaSeconds 本帧时间步长（秒）
      */
-    private void decaySupplyCooldowns(double deltaSeconds) {
-        if (visitedSupplyCooldowns.isEmpty() || deltaSeconds <= 0.0) {
+    private <T> void decaySupplyCooldowns(Map<T, Double> cooldowns, double deltaSeconds) {
+        if (cooldowns.isEmpty() || deltaSeconds <= 0.0) {
             return;
         }
-        Iterator<Map.Entry<Vector2D, Double>> iterator = visitedSupplyCooldowns.entrySet().iterator();
+        Iterator<Map.Entry<T, Double>> iterator = cooldowns.entrySet().iterator();
         while (iterator.hasNext()) {
-            Map.Entry<Vector2D, Double> entry = iterator.next();
+            Map.Entry<T, Double> entry = iterator.next();
             double remaining = entry.getValue() - deltaSeconds;
             if (remaining <= 0.0) {
                 iterator.remove();
@@ -212,16 +221,42 @@ public final class HardAiStrategy implements AiStrategy {
     }
 
     /**
-     * 在追击敌方与巡查未冷却且 BFS 可达的附近补给点之间选择本帧移动目标。
-     * 一旦到达锁定补给点，即对整个邻近补给点群施加访问冷却并切回追击敌方；
-     * 若锁定点不可达或长时间无进展，则自动解锁并记入冷却，杜绝永久锁死。
+     * 优先维持有效的真实道具锁定，解锁后再选附近最近的可达道具。
+     * 无可追踪道具时巡查附近刷新点或追击敌方。追踪停滞会触发冷却，到达静态刷新点会冷却整个邻近点群。
      *
      * @param selfPos 自身坐标
      * @param enemyPos 敌方坐标
+     * @param powerUps 场上的道具列表
      * @param deltaSeconds 本帧时间步长（秒）
      * @return 选定的战术移动目标坐标
      */
-    private Vector2D selectTacticalMoveTarget(Vector2D selfPos, Vector2D enemyPos, double deltaSeconds) {
+    private Vector2D selectTacticalMoveTarget(
+            Vector2D selfPos, Vector2D enemyPos, List<PowerUp> powerUps, double deltaSeconds
+    ) {
+        if (lockedPowerUp != null) {
+            Vector2D position = lockedPowerUp.getPosition();
+            if (lockedPowerUp.isActive() && powerUps.contains(lockedPowerUp)
+                    && !stalledPowerUpCooldowns.containsKey(lockedPowerUp)
+                    && AiTactics.isReachable(map, selfPos, position)) {
+                if (!hasSupplyStalled(selfPos.distanceTo(position), deltaSeconds)) {
+                    return position;
+                }
+                stalledPowerUpCooldowns.put(lockedPowerUp, SUPPLY_VISIT_COOLDOWN_SECONDS);
+                if (map.getPowerUpSpawns().contains(position)) {
+                    visitedSupplyCooldowns.put(position, SUPPLY_VISIT_COOLDOWN_SECONDS);
+                }
+            }
+            clearLockedSupplyTarget();
+        }
+
+        PowerUp nearestPowerUp = findNearestAvailablePowerUp(selfPos, powerUps);
+        if (nearestPowerUp != null) {
+            Vector2D position = nearestPowerUp.getPosition();
+            lockedPowerUp = nearestPowerUp;
+            lockSupplyTarget(position, selfPos.distanceTo(position));
+            return position;
+        }
+
         List<Vector2D> powerUpSpawns = map.getPowerUpSpawns();
         if (powerUpSpawns.isEmpty()) {
             return enemyPos;
@@ -236,19 +271,11 @@ public final class HardAiStrategy implements AiStrategy {
             } else if (!AiTactics.isReachable(map, selfPos, lockedSupplyTarget)) {
                 visitedSupplyCooldowns.put(lockedSupplyTarget, SUPPLY_VISIT_COOLDOWN_SECONDS);
                 clearLockedSupplyTarget();
+            } else if (hasSupplyStalled(currentDist, deltaSeconds)) {
+                visitedSupplyCooldowns.put(lockedSupplyTarget, SUPPLY_VISIT_COOLDOWN_SECONDS);
+                clearLockedSupplyTarget();
             } else {
-                if (currentDist < lockedSupplyBestDistance - 1.0) {
-                    lockedSupplyBestDistance = currentDist;
-                    lockedSupplyStallSeconds = 0.0;
-                } else {
-                    lockedSupplyStallSeconds += deltaSeconds;
-                }
-                if (lockedSupplyStallSeconds >= SUPPLY_STALL_TIMEOUT_SECONDS) {
-                    visitedSupplyCooldowns.put(lockedSupplyTarget, SUPPLY_VISIT_COOLDOWN_SECONDS);
-                    clearLockedSupplyTarget();
-                } else {
-                    return lockedSupplyTarget;
-                }
+                return lockedSupplyTarget;
             }
         }
 
@@ -275,21 +302,72 @@ public final class HardAiStrategy implements AiStrategy {
         }
 
         if (nearestAvailable != null) {
-            lockedSupplyTarget = nearestAvailable;
-            lockedSupplyBestDistance = bestSupplyDist;
-            lockedSupplyStallSeconds = 0.0;
+            lockSupplyTarget(nearestAvailable, bestSupplyDist);
             return lockedSupplyTarget;
         }
         return enemyPos;
     }
 
     /**
+     * 查找感知半径内最近的可达存活道具，跳过仍处于停滞冷却的道具。
+     *
+     * @param selfPos 自身坐标
+     * @param powerUps 场上的道具列表
+     * @return 最近的可用道具，没有时返回 {@code null}
+     */
+    private PowerUp findNearestAvailablePowerUp(Vector2D selfPos, List<PowerUp> powerUps) {
+        PowerUp nearest = null;
+        double bestDistance = Double.POSITIVE_INFINITY;
+        for (PowerUp powerUp : powerUps) {
+            if (!powerUp.isActive() || stalledPowerUpCooldowns.containsKey(powerUp)) {
+                continue;
+            }
+            Vector2D position = powerUp.getPosition();
+            double distance = selfPos.distanceTo(position);
+            if (distance <= POWER_UP_CONTEST_RADIUS && distance < bestDistance
+                    && AiTactics.isReachable(map, selfPos, position)) {
+                nearest = powerUp;
+                bestDistance = distance;
+            }
+        }
+        return nearest;
+    }
+
+    /**
+     * 更新当前补给目标的接近进度，并检查是否持续停滞。
+     *
+     * @param distance 自身到目标的当前距离（像素）
+     * @param deltaSeconds 本帧时间步长（秒）
+     * @return 停滞时间达到超时阈值时返回 {@code true}
+     */
+    private boolean hasSupplyStalled(double distance, double deltaSeconds) {
+        if (distance < lockedSupplyBestDistance - 1.0) {
+            lockedSupplyBestDistance = distance;
+            lockedSupplyStallSeconds = 0.0;
+        } else {
+            lockedSupplyStallSeconds += deltaSeconds;
+        }
+        return lockedSupplyStallSeconds >= SUPPLY_STALL_TIMEOUT_SECONDS;
+    }
+
+    /**
+     * 锁定新的补给坐标并重置进度计时。
+     *
+     * @param target 补给目标坐标，清除目标时为空
+     * @param distance 自身到目标的初始距离（像素）
+     */
+    private void lockSupplyTarget(Vector2D target, double distance) {
+        lockedSupplyTarget = target;
+        lockedSupplyBestDistance = distance;
+        lockedSupplyStallSeconds = 0.0;
+    }
+
+    /**
      * 清除当前锁定的补给巡查目标及其无进展超时计时器。
      */
     private void clearLockedSupplyTarget() {
-        lockedSupplyTarget = null;
-        lockedSupplyBestDistance = Double.POSITIVE_INFINITY;
-        lockedSupplyStallSeconds = 0.0;
+        lockedPowerUp = null;
+        lockSupplyTarget(null, Double.POSITIVE_INFINITY);
     }
 
     /**

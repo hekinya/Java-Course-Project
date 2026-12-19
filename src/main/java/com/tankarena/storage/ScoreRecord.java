@@ -33,17 +33,17 @@ public final class ScoreRecord {
 
     /**
      * 创建一条战绩。
-     * @param playerName 玩家名称
+     * @param playerName 玩家名称，必须包含非空白字符
      * @param mode 对战模式
      * @param difficulty 人机难度，本地双人模式可传空
-     * @param mapName 地图名称
+     * @param mapName 地图名称，必须包含非空白字符
      * @param winner 获胜阵营
      * @param blueRounds 蓝方胜局数
      * @param redRounds 红方胜局数
      * @param durationSeconds 对局时长，单位为秒
-     * @param recordedAt 记录时间的显示文本
+     * @param recordedAt 记录时间的显示文本，必须包含非空白字符
      * @throws NullPointerException 任一必填字段为空引用
-     * @throws IllegalArgumentException 局数或时长无效，或人机模式缺少难度
+     * @throws IllegalArgumentException 必填文本为空或全为空白、局数或时长无效、胜方局数低于负方，或人机模式缺少难度
      */
     public ScoreRecord(String playerName, GameMode mode, AiDifficulty difficulty, String mapName,
                        Team winner, int blueRounds, int redRounds, double durationSeconds, String recordedAt) {
@@ -52,11 +52,19 @@ public final class ScoreRecord {
         this.mapName = Objects.requireNonNull(mapName, "mapName");
         this.winner = Objects.requireNonNull(winner, "winner");
         this.recordedAt = Objects.requireNonNull(recordedAt, "recordedAt");
+        if (playerName.isBlank() || mapName.isBlank() || recordedAt.isBlank()) {
+            throw new IllegalArgumentException("玩家名称、地图名称与记录时间必须包含非空白字符");
+        }
         if (difficulty == null && mode != GameMode.PVP_LOCAL) {
             throw new IllegalArgumentException("人机战绩必须提供难度");
         }
         if (blueRounds < 0 || redRounds < 0 || !Double.isFinite(durationSeconds) || durationSeconds < 0) {
             throw new IllegalArgumentException("局数和时长必须为非负有效数值");
+        }
+        int winnerRounds = winner == Team.BLUE ? blueRounds : redRounds;
+        int loserRounds = winner == Team.BLUE ? redRounds : blueRounds;
+        if (winnerRounds < loserRounds) {
+            throw new IllegalArgumentException("胜方局数不能低于负方局数");
         }
         this.difficulty = difficulty;
         this.blueRounds = blueRounds;
@@ -153,7 +161,7 @@ public final class ScoreRecord {
     }
 
     /**
-     * 将战绩编码为一行 CSV，自由文本中的换行会转换成空格。
+     * 将战绩编码为一行 CSV，文本字段加双引号，字段内双引号加倍，CRLF、CR 或 LF 各转换成一个空格。
      * @return 不带行结束符的 CSV 战绩
      */
     public String toCsvLine() {
@@ -165,7 +173,7 @@ public final class ScoreRecord {
     /**
      * 解码一行战绩，支持带逗号和双引号的文本字段。
      * @param line CSV 文本行
-     * @return 解码后的战绩，空行、表头或损坏的行返回空
+     * @return 解码后的战绩，空行、表头、必填文本为空白或其他无效的行返回 {@code null}
      */
     public static ScoreRecord fromCsvLine(String line) {
         if (line == null || line.isBlank()) {

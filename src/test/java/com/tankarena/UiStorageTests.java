@@ -88,6 +88,7 @@ public final class UiStorageTests {
         testMenuConfirmation();
         testMenuInputBindings();
         testCallingCardRendering();
+        testScoreRecordRequiredText();
         testFileScoreRepository();
         testOverlaysRenderingAndHitTest();
         testNewPanelsRenderingAndState();
@@ -504,6 +505,32 @@ public final class UiStorageTests {
             }
         }
         return differences;
+    }
+
+    /** 验证必填文本与 CSV 损坏行校验，以及本地双人难度省略和单行转义。 */
+    private static void testScoreRecordRequiredText() {
+        String[][] invalidFields = {{" \t", "Map", "Time"}, {"Player", "", "Time"}, {"Player", "Map", "\r\n"}};
+        for (String[] invalid : invalidFields) {
+            boolean rejected = false;
+            try {
+                new ScoreRecord(invalid[0], GameMode.PVP_LOCAL, null, invalid[1], Team.BLUE, 2, 0, 1, invalid[2]);
+            } catch (IllegalArgumentException expected) {
+                rejected = true;
+            }
+            assert rejected : "战绩构造器应拒绝任一空白必填文本";
+        }
+
+        assert ScoreRecord.fromCsvLine(",PVP_LOCAL,,m,BLUE,2,0,1,t") == null : "应拒绝空玩家名";
+        assert ScoreRecord.fromCsvLine("a,PVP_LOCAL,,\"  \",BLUE,2,0,1,t") == null : "应拒绝带引号的空白地图名";
+        assert ScoreRecord.fromCsvLine("a,PVP_LOCAL,,m,BLUE,2,0,1,\t") == null : "应拒绝空白记录时间";
+        assert ScoreRecord.fromCsvLine("a,PVP_LOCAL,,m,BLUE,0,99,1,t") == null : "应拒绝胜方与比分矛盾的损坏行";
+
+        ScoreRecord source = new ScoreRecord("A, \"B\"", GameMode.PVP_LOCAL, null, "Map\r\nNorth\rEast\nSide",
+                Team.BLUE, 2, 0, 1, "Time");
+        ScoreRecord decoded = ScoreRecord.fromCsvLine(source.toCsvLine());
+        assert decoded != null && decoded.getDifficulty() == null : "本地双人战绩允许省略难度";
+        assert decoded.getPlayerName().equals(source.getPlayerName()) : "CSV 应保留文本内逗号和双引号";
+        assert decoded.getMapName().equals("Map North East Side") : "每个换行应归一化为一个空格";
     }
 
     /** 验证本地 CSV 战绩仓库的保存、排序、容错读取与清空行为。 */

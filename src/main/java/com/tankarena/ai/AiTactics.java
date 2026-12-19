@@ -2,12 +2,15 @@ package com.tankarena.ai;
 
 import com.tankarena.config.Direction;
 import com.tankarena.config.GameConfig;
+import com.tankarena.engine.CollisionResolver;
 import com.tankarena.engine.GameWorld;
 import com.tankarena.map.ArenaMap;
+import com.tankarena.math.RectBounds;
 import com.tankarena.math.Vector2D;
 import com.tankarena.model.Tank;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
@@ -15,7 +18,7 @@ import java.util.OptionalDouble;
 /**
  * 人机 AI 战术几何、网格寻路与射线跳弹辅助工具类。
  * 集中封装最近敌方检索、统一炮弹半径口径的直线视野（LOS）判定、基于 24×15 网格的轻量 BFS 寻路
- * 以及基于网格邻域加速与二分首次接触点求精的 1 次反弹跳弹预判。
+ * 以及按实弹物理子步模拟、用网格筛选墙体接触的一次反弹预判。
  */
 final class AiTactics {
 
@@ -40,20 +43,22 @@ final class AiTactics {
     /** 直线视野（LOS）采样步进距离（像素）。 */
     private static final double LOS_STEP_PIXELS = 4.0;
 
-    /** 跳弹试探射线粗步进距离（像素）。 */
-    private static final double RICOCHET_STEP_PIXELS = 4.0;
+    /** 正常对局中炮弹单个物理子步的时长（秒）。 */
+    private static final double BULLET_SUB_STEP_SECONDS = GameConfig.FIXED_TIME_STEP / GameConfig.BULLET_SUB_STEPS;
 
-    /** 首次接触点二分求精迭代次数（4px / 2^12，精度小于 0.001px）。 */
-    private static final int CONTACT_BINARY_SEARCH_STEPS = 12;
+    /** 炮弹寿命内允许推进的物理子步数。 */
+    private static final int BULLET_LIFETIME_SUB_STEPS =
+            (int) Math.ceil(GameConfig.BULLET_MAX_LIFETIME_SECONDS / GameConfig.FIXED_TIME_STEP)
+                    * GameConfig.BULLET_SUB_STEPS;
 
-    /** 跳弹试探射线的最大飞行距离（像素）。 */
-    private static final double RICOCHET_MAX_DISTANCE = 920.0;
+    /** 炮弹与坦克的碰撞半径之和。 */
+    private static final double TANK_HIT_RADIUS = GameConfig.TANK_RADIUS + GameConfig.BULLET_RADIUS;
+
+    /** 炮弹与坦克的碰撞距离阈值平方。 */
+    private static final double TANK_HIT_RADIUS_SQUARED = TANK_HIT_RADIUS * TANK_HIT_RADIUS;
 
     /** 跳弹试探候选角度数量（每 4 度扫描一束射线）。 */
     private static final int RICOCHET_ANGLE_SAMPLES = 90;
-
-    /** 跳弹墙角判定容差：法线水平/垂直分量差小于该值视为撞击墙角，不作为可靠跳弹点。 */
-    private static final double CORNER_NORMAL_AMBIGUITY_EPSILON = 0.25;
 
     /**
      * 私有构造方法，禁止外部实例化工具类。
@@ -491,16 +496,13 @@ final class AiTactics {
     }
 
     /**
-     * 困难 AI 专用：发射 90 束试探射线并基于精确首次接触点与法线模拟 1 次墙面镜像反弹，
-     * 返回能命中掩体后目标且最接近目标中心的跳弹射击角。
-     * <p>
-     * 碰撞检测使用 3×3 网格邻域查询与二分首次接触点求精（保留步内剩余位移），
-     * 命中判定半径统一为 {@code TANK_RADIUS + BULLET_RADIUS}（20px）。
+     * 扫描 90 个发射角，选出一次反弹后最接近目标中心且能命中的角度。
+     * 发射起点、墙体反射和命中顺序按固定帧物理子步模拟。
      *
      * @param map 当前战术地图，不能为空
-     * @param origin 发射起点坐标，不能为空
-     * @param target 敌方目标坐标，不能为空
-     * @return 若存在有效的一次反弹命中路径，返回最精准的发射角（弧度）；否则返回 {@link OptionalDouble#empty()}
+     * @param origin 发射坦克中心坐标，不能为空
+     * @param target 敌方坦克中心坐标，不能为空
+     * @return 命中角（弧度），无解时返回 {@link OptionalDouble#empty()}
      * @throws NullPointerException 如果地图、起点或目标为空
      */
     static OptionalDouble findOneBounceAimAngle(ArenaMap map, Vector2D origin, Vector2D target) {
@@ -508,23 +510,16 @@ final class AiTactics {
         Objects.requireNonNull(origin, "起点坐标不能为空");
         Objects.requireNonNull(target, "目标坐标不能为空");
 
-        double hitRadius = GameConfig.TANK_RADIUS + GameConfig.BULLET_RADIUS;
-        double hitRadiusSquared = hitRadius * hitRadius;
+        boolean gridAlignedWalls = hasGridAlignedWalls(map);
         double bestMissDistanceSquared = Double.POSITIVE_INFINITY;
         double bestAngle = Double.NaN;
 
         for (int sample = 0; sample < RICOCHET_ANGLE_SAMPLES; sample++) {
             double candidateAngle = (Math.PI * 2.0 * sample) / RICOCHET_ANGLE_SAMPLES;
-            double missDistSq = simulateOneBounceMinDistanceSquared(
-                    map,
-                    origin.getX(),
-                    origin.getY(),
-                    target.getX(),
-                    target.getY(),
-                    candidateAngle
-            );
-            if (missDistSq <= hitRadiusSquared && missDistSq < bestMissDistanceSquared) {
-                bestMissDistanceSquared = missDistSq;
+            double missDistanceSquared = simulateOneBounceMinDistanceSquared(
+                    map, gridAlignedWalls, origin, target, candidateAngle);
+            if (missDistanceSquared <= TANK_HIT_RADIUS_SQUARED && missDistanceSquared < bestMissDistanceSquared) {
+                bestMissDistanceSquared = missDistanceSquared;
                 bestAngle = candidateAngle;
             }
         }
@@ -532,244 +527,185 @@ final class AiTactics {
     }
 
     /**
-     * 模拟单束射线沿指定角度推进，在首次撞墙处二分求得接触点，沿反射方向继续模拟至再次撞墙或耗尽射程。
-     *
-     * @param map 战术地图
-     * @param originX 起点横坐标
-     * @param originY 起点纵坐标
-     * @param targetX 目标横坐标
-     * @param targetY 目标纵坐标
-     * @param angleRadians 初始发射角（弧度）
-     * @return 反弹后弹道到目标中心的最小距离平方，未发生有效反弹时返回 {@link Double#POSITIVE_INFINITY}
-     */
-    private static double simulateOneBounceMinDistanceSquared(
-            ArenaMap map,
-            double originX,
-            double originY,
-            double targetX,
-            double targetY,
-            double angleRadians
-    ) {
-        double bulletRadius = GameConfig.BULLET_RADIUS;
-        if (intersectsAnyWall(map, originX, originY, bulletRadius)) {
-            return Double.POSITIVE_INFINITY;
-        }
-
-        double vx = Math.cos(angleRadians);
-        double vy = Math.sin(angleRadians);
-        double x = originX;
-        double y = originY;
-        boolean hasBounced = false;
-        double traveled = 0.0;
-        double bestDistSq = Double.POSITIVE_INFINITY;
-
-        while (traveled < RICOCHET_MAX_DISTANCE) {
-            double step = Math.min(RICOCHET_STEP_PIXELS, RICOCHET_MAX_DISTANCE - traveled);
-            double nextX = x + vx * step;
-            double nextY = y + vy * step;
-
-            if (intersectsAnyWall(map, nextX, nextY, bulletRadius)) {
-                if (hasBounced) {
-                    // 仅预测 1 次反弹路径，第二次撞墙前先检查到接触点的末尾线段后结束。
-                    double tHit = refineFirstContactRatio(map, x, y, nextX, nextY, bulletRadius);
-                    double endX = x + (nextX - x) * tHit;
-                    double endY = y + (nextY - y) * tHit;
-                    double tailDistSq = distanceSquaredPointToSegment(x, y, endX, endY, targetX, targetY);
-                    if (tailDistSq < bestDistSq) {
-                        bestDistSq = tailDistSq;
-                    }
-                    break;
-                }
-
-                // 二分定位精确首次接触比例 tLow（未碰撞）与 tHigh（刚碰撞），误差小于 0.001 像素。
-                double tLow = 0.0;
-                double tHigh = 1.0;
-                for (int iter = 0; iter < CONTACT_BINARY_SEARCH_STEPS; iter++) {
-                    double mid = 0.5 * (tLow + tHigh);
-                    double mx = x + (nextX - x) * mid;
-                    double my = y + (nextY - y) * mid;
-                    if (intersectsAnyWall(map, mx, my, bulletRadius)) {
-                        tHigh = mid;
-                    } else {
-                        tLow = mid;
-                    }
-                }
-
-                double contactX = x + (nextX - x) * tLow;
-                double contactY = y + (nextY - y) * tLow;
-                double probeHitX = x + (nextX - x) * tHigh;
-                double probeHitY = y + (nextY - y) * tHigh;
-
-                int reflectionAxis = resolveWallReflectionAxis(map, contactX, contactY, probeHitX, probeHitY);
-                if (reflectionAxis == 0) {
-                    // 撞到模糊墙角时反射方向不可靠，放弃该候选角。
-                    return Double.POSITIVE_INFINITY;
-                }
-                if (reflectionAxis == 1) {
-                    vx = -vx;
-                } else {
-                    vy = -vy;
-                }
-
-                // 保留本步剩余位移，从精确接触点沿反射方向继续推进，避免丢失位移造成落点偏移。
-                double remaining = step * (1.0 - tLow);
-                double afterX = contactX + vx * remaining;
-                double afterY = contactY + vy * remaining;
-                traveled += step;
-                hasBounced = true;
-
-                if (intersectsAnyWall(map, afterX, afterY, bulletRadius)) {
-                    // 反弹后立即撞击紧邻的第二面墙（如内拐角），放弃该路径。
-                    return Double.POSITIVE_INFINITY;
-                }
-
-                double segDistSq = distanceSquaredPointToSegment(contactX, contactY, afterX, afterY, targetX, targetY);
-                if (segDistSq < bestDistSq) {
-                    bestDistSq = segDistSq;
-                }
-                x = afterX;
-                y = afterY;
-                continue;
-            }
-
-            if (hasBounced) {
-                double segDistSq = distanceSquaredPointToSegment(x, y, nextX, nextY, targetX, targetY);
-                if (segDistSq < bestDistSq) {
-                    bestDistSq = segDistSq;
-                }
-            }
-
-            x = nextX;
-            y = nextY;
-            traveled += step;
-        }
-        return bestDistSq;
-    }
-
-    /**
-     * 使用单束 1 次反弹射线复核指定瞄准角在当前双方坐标下是否仍命中目标碰撞圆（{@code 20px}）。
-     * 用于困难 AI 复核缓存跳弹角在自身或目标移动后是否依然有效，避免射出偏出弹道。
+     * 以当前双方坐标重新模拟缓存角，确认炮弹能在一次反弹后命中。
      *
      * @param map 战术地图，不能为空
-     * @param origin 自身当前坐标，不能为空
-     * @param target 目标当前坐标，不能为空
+     * @param origin 发射坦克中心坐标，不能为空
+     * @param target 敌方坦克中心坐标，不能为空
      * @param aimAngle 待复核瞄准角（弧度）
-     * @return 仍命中目标碰撞圆返回 {@code true}
+     * @return 一次反弹后命中目标返回 {@code true}
      * @throws NullPointerException 如果地图、起点或目标为空
      */
     static boolean isOneBounceAngleHittingTarget(ArenaMap map, Vector2D origin, Vector2D target, double aimAngle) {
         Objects.requireNonNull(map, "战术地图不能为空");
         Objects.requireNonNull(origin, "发射起点不能为空");
         Objects.requireNonNull(target, "目标坐标不能为空");
-        if (!Double.isFinite(aimAngle)) {
-            return false;
-        }
-        double hitRadius = GameConfig.TANK_RADIUS + GameConfig.BULLET_RADIUS;
-        double hitRadiusSquared = hitRadius * hitRadius;
-        double distSq = simulateOneBounceMinDistanceSquared(
-                map,
-                origin.getX(),
-                origin.getY(),
-                target.getX(),
-                target.getY(),
-                aimAngle
-        );
-        return distSq <= hitRadiusSquared;
+        return Double.isFinite(aimAngle) && simulateOneBounceMinDistanceSquared(
+                map, hasGridAlignedWalls(map), origin, target, aimAngle) <= TANK_HIT_RADIUS_SQUARED;
     }
 
     /**
-     * 使用二分查找定位线段上首次触碰墙体的比例（用于二跳前截断末尾检测段）。
+     * 从安全炮口推进炮弹子步，到二次反弹或寿命结束为止，以离散命中点给候选角评分。
+     * 开启自伤时，排除在命中敌方之前先击中射手的弹道。
      *
      * @param map 战术地图
-     * @param x0 起点横坐标
-     * @param y0 起点纵坐标
-     * @param x1 终点横坐标
-     * @param y1 终点纵坐标
-     * @param radius 检测半径
-     * @return 首次接触前夕的比例 {@code [0, 1]}
+     * @param gridAlignedWalls 墙体能否用网格进行宽相位筛选
+     * @param origin 发射坦克中心坐标
+     * @param target 敌方坦克中心坐标
+     * @param angleRadians 发射角（弧度）
+     * @return 一次反弹后子步落点到目标中心的最小距离平方，无有效反弹或先命中射手时返回正无穷
      */
-    private static double refineFirstContactRatio(
-            ArenaMap map,
-            double x0,
-            double y0,
-            double x1,
-            double y1,
-            double radius
+    private static double simulateOneBounceMinDistanceSquared(
+            ArenaMap map, boolean gridAlignedWalls, Vector2D origin, Vector2D target, double angleRadians
     ) {
-        double low = 0.0;
-        double high = 1.0;
-        for (int iter = 0; iter < CONTACT_BINARY_SEARCH_STEPS; iter++) {
-            double mid = 0.5 * (low + high);
-            double mx = x0 + (x1 - x0) * mid;
-            double my = y0 + (y1 - y0) * mid;
-            if (intersectsAnyWall(map, mx, my, radius)) {
-                high = mid;
-            } else {
-                low = mid;
+        // Tank 会将炮塔角归一化到 (-π, π]，确保炮口与子步方向采用相同的三角函数输入。
+        double wrapped = (angleRadians + Math.PI) % (Math.PI * 2.0);
+        double turretAngle = (wrapped <= 0.0 ? wrapped + Math.PI * 2.0 : wrapped) - Math.PI;
+        Vector2D direction = Vector2D.fromAngle(turretAngle);
+        List<RectBounds> walls = map.getWallBounds();
+        Vector2D spawn = origin.add(direction.scale(Tank.MUZZLE_OFFSET_PIXELS));
+        if (!gridAlignedWalls || mightTouchGridWall(map, spawn.getX(), spawn.getY())) {
+            spawn = CollisionResolver.pushOutOfWalls(spawn, GameConfig.BULLET_RADIUS, walls);
+            if (CollisionResolver.collidesWithAnyWall(spawn, GameConfig.BULLET_RADIUS, walls)) {
+                return Double.POSITIVE_INFINITY;
             }
         }
-        return low;
+
+        double velocityX = direction.getX() * GameConfig.BULLET_SPEED;
+        double velocityY = direction.getY() * GameConfig.BULLET_SPEED;
+        double stepX = velocityX * BULLET_SUB_STEP_SECONDS;
+        double stepY = velocityY * BULLET_SUB_STEP_SECONDS;
+        double x = spawn.getX();
+        double y = spawn.getY();
+        boolean hasBounced = false;
+        boolean selfDamageEnabled = GameConfig.isSelfDamageEnabled();
+        double bestDistanceSquared = Double.POSITIVE_INFINITY;
+
+        for (int subStep = 0; subStep < BULLET_LIFETIME_SUB_STEPS; subStep++) {
+            x += stepX;
+            y += stepY;
+
+            if (!gridAlignedWalls || mightTouchGridWall(map, x, y)) {
+                // 与 PhysicsEngine 一样在子步落点汇总接触，用最深的入射面作主法线。
+                Vector2D position = Vector2D.of(x, y);
+                Vector2D corrected = position;
+                Vector2D primaryNormal = null;
+                double deepestPush = -1.0;
+                boolean overlapping = false;
+                boolean hitsVerticalFace = false;
+                boolean hitsHorizontalFace = false;
+                for (RectBounds wall : walls) {
+                    if (!wall.intersectsCircle(position, GameConfig.BULLET_RADIUS)) {
+                        continue;
+                    }
+                    overlapping = true;
+                    Vector2D normal = CollisionResolver.collisionNormal(position, wall);
+                    if (velocityX * normal.getX() + velocityY * normal.getY() >= 0.0) {
+                        continue;
+                    }
+                    hitsVerticalFace |= normal.getY() == 0.0;
+                    hitsHorizontalFace |= normal.getX() == 0.0;
+                    Vector2D candidate = CollisionResolver.depenetrate(position, GameConfig.BULLET_RADIUS, wall);
+                    double push = position.distanceTo(candidate);
+                    if (push > deepestPush) {
+                        deepestPush = push;
+                        primaryNormal = normal;
+                        corrected = candidate;
+                    }
+                }
+                if (overlapping) {
+                    Vector2D safe = CollisionResolver.pushOutOfWalls(corrected, GameConfig.BULLET_RADIUS, walls);
+                    if (CollisionResolver.collidesWithAnyWall(safe, GameConfig.BULLET_RADIUS, walls)) {
+                        break;
+                    }
+                    x = safe.getX();
+                    y = safe.getY();
+                }
+                if (primaryNormal != null) {
+                    if (hasBounced) {
+                        break;
+                    }
+                    double absX = Math.abs(primaryNormal.getX());
+                    double absY = Math.abs(primaryNormal.getY());
+                    boolean corner = (hitsVerticalFace && hitsHorizontalFace) || absX == absY;
+                    if (corner || absX > absY) {
+                        velocityX = -velocityX;
+                        stepX = -stepX;
+                    }
+                    if (corner || absY > absX) {
+                        velocityY = -velocityY;
+                        stepY = -stepY;
+                    }
+                    hasBounced = true;
+                }
+            }
+
+            // 先前已命中敌方的炮弹会被销毁，之后的子步只用于计算瞄准评分。
+            if (hasBounced && selfDamageEnabled && bestDistanceSquared > TANK_HIT_RADIUS_SQUARED) {
+                double shooterDx = x - origin.getX();
+                double shooterDy = y - origin.getY();
+                if (shooterDx * shooterDx + shooterDy * shooterDy <= TANK_HIT_RADIUS_SQUARED) {
+                    return Double.POSITIVE_INFINITY;
+                }
+            }
+
+            double dx = x - target.getX();
+            double dy = y - target.getY();
+            double distanceSquared = dx * dx + dy * dy;
+            if (hasBounced) {
+                bestDistanceSquared = Math.min(bestDistanceSquared, distanceSquared);
+            } else if (distanceSquared <= TANK_HIT_RADIUS_SQUARED) {
+                // 先直击目标会销毁炮弹，后续不再有一次反弹命中。
+                break;
+            }
+        }
+        return bestDistanceSquared;
     }
 
     /**
-     * 在接触点的 3×3 网格邻域内查找实际碰撞墙面并返回反射轴：
-     * {@code 1} 表示撞击竖墙（翻转 vx），{@code 2} 表示撞击横墙（翻转 vy），{@code 0} 表示墙角模糊。
+     * 检查实际墙体边界是否都对应完整的墙体网格，确保用网格加速时不会漏掉自定义边界。
      *
      * @param map 战术地图
-     * @param contactX 接触前瞬间圆心横坐标
-     * @param contactY 接触前瞬间圆心纵坐标
-     * @param probeHitX 刚侵入墙体的圆心横坐标
-     * @param probeHitY 刚侵入墙体的圆心纵坐标
-     * @return 反射轴编码（1=竖墙翻转vx，2=横墙翻转vy，0=不可靠墙角）
+     * @return 所有墙体边界均与网格匹配时返回 {@code true}
      */
-    private static int resolveWallReflectionAxis(
-            ArenaMap map,
-            double contactX,
-            double contactY,
-            double probeHitX,
-            double probeHitY
-    ) {
+    private static boolean hasGridAlignedWalls(ArenaMap map) {
         int tileSize = map.getTileSize();
-        int centerCol = (int) Math.floor(probeHitX / tileSize);
-        int centerRow = (int) Math.floor(probeHitY / tileSize);
+        for (RectBounds wall : map.getWallBounds()) {
+            int col = (int) Math.floor(wall.getMinX() / tileSize);
+            int row = (int) Math.floor(wall.getMinY() / tileSize);
+            if (!map.isWallAtTile(col, row)
+                    || wall.getMinX() != (double) col * tileSize || wall.getMaxX() != (col + 1.0) * tileSize
+                    || wall.getMinY() != (double) row * tileSize || wall.getMaxY() != (row + 1.0) * tileSize) {
+                return false;
+            }
+        }
+        return true;
+    }
 
-        double bestDistSq = Double.POSITIVE_INFINITY;
-        double bestAbsNx = 0.0;
-        double bestAbsNy = 0.0;
-
-        for (int row = centerRow - 1; row <= centerRow + 1; row++) {
-            for (int col = centerCol - 1; col <= centerCol + 1; col++) {
-                if (!map.isWallAtTile(col, row)) {
-                    continue;
-                }
-                double minX = col * (double) tileSize;
-                double minY = row * (double) tileSize;
-                double maxX = minX + tileSize;
-                double maxY = minY + tileSize;
-
-                double closestHitX = Math.max(minX, Math.min(probeHitX, maxX));
-                double closestHitY = Math.max(minY, Math.min(probeHitY, maxY));
-                double hdx = probeHitX - closestHitX;
-                double hdy = probeHitY - closestHitY;
-                double distSq = hdx * hdx + hdy * hdy;
-
-                if (distSq < bestDistSq) {
-                    bestDistSq = distSq;
-                    double closestContactX = Math.max(minX, Math.min(contactX, maxX));
-                    double closestContactY = Math.max(minY, Math.min(contactY, maxY));
-                    bestAbsNx = Math.abs(contactX - closestContactX);
-                    bestAbsNy = Math.abs(contactY - closestContactY);
+    /**
+     * 检查炮弹外接方框覆盖的网格中是否有墙，以跳过空地子步的逐墙检测。
+     *
+     * @param map 战术地图
+     * @param x 炮弹中心横坐标
+     * @param y 炮弹中心纵坐标
+     * @return 外接方框可能触及墙体时返回 {@code true}
+     */
+    private static boolean mightTouchGridWall(ArenaMap map, double x, double y) {
+        double radius = GameConfig.BULLET_RADIUS;
+        int tileSize = map.getTileSize();
+        // 左边与上边恰好相切时，也要检查边界另一侧的格子。
+        int minCol = (int) Math.ceil((x - radius) / tileSize) - 1;
+        int maxCol = (int) Math.floor((x + radius) / tileSize);
+        int minRow = (int) Math.ceil((y - radius) / tileSize) - 1;
+        int maxRow = (int) Math.floor((y + radius) / tileSize);
+        for (int row = minRow; row <= maxRow; row++) {
+            for (int col = minCol; col <= maxCol; col++) {
+                if (map.isWallAtTile(col, row)) {
+                    return true;
                 }
             }
         }
-
-        if (!Double.isFinite(bestDistSq)) {
-            return 0;
-        }
-        if (Math.abs(bestAbsNx - bestAbsNy) < CORNER_NORMAL_AMBIGUITY_EPSILON) {
-            return 0;
-        }
-        return bestAbsNx > bestAbsNy ? 1 : 2;
+        return false;
     }
 
     /**
@@ -807,42 +743,6 @@ final class AiTactics {
             }
         }
         return false;
-    }
-
-    /**
-     * 计算点 {@code (px, py)} 到线段 {@code (ax, ay) -> (bx, by)} 的最短距离平方。
-     *
-     * @param ax 线段起点横坐标
-     * @param ay 线段起点纵坐标
-     * @param bx 线段终点横坐标
-     * @param by 线段终点纵坐标
-     * @param px 目标点横坐标
-     * @param py 目标点纵坐标
-     * @return 最短距离的平方
-     */
-    private static double distanceSquaredPointToSegment(
-            double ax,
-            double ay,
-            double bx,
-            double by,
-            double px,
-            double py
-    ) {
-        double abx = bx - ax;
-        double aby = by - ay;
-        double abLenSq = abx * abx + aby * aby;
-        if (abLenSq <= 1e-12) {
-            double dx = px - ax;
-            double dy = py - ay;
-            return dx * dx + dy * dy;
-        }
-        double t = ((px - ax) * abx + (py - ay) * aby) / abLenSq;
-        t = Math.max(0.0, Math.min(1.0, t));
-        double projX = ax + abx * t;
-        double projY = ay + aby * t;
-        double dx = px - projX;
-        double dy = py - projY;
-        return dx * dx + dy * dy;
     }
 
     /**

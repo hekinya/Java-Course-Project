@@ -5,13 +5,16 @@ import com.tankarena.ai.EasyAiStrategy;
 import com.tankarena.ai.HardAiStrategy;
 import com.tankarena.ai.NormalAiStrategy;
 import com.tankarena.config.AiDifficulty;
+import com.tankarena.config.Direction;
 import com.tankarena.config.GameConfig;
 import com.tankarena.config.GameMode;
 import com.tankarena.config.GameState;
 import com.tankarena.config.PowerUpType;
 import com.tankarena.config.Team;
 import com.tankarena.controller.ControlCommand;
+import com.tankarena.engine.CollisionResolver;
 import com.tankarena.engine.GameWorld;
+import com.tankarena.engine.PhysicsEngine;
 import com.tankarena.event.GameEvent;
 import com.tankarena.event.GameEventBus;
 import com.tankarena.event.GameEventType;
@@ -25,6 +28,7 @@ import com.tankarena.match.PowerUpSpawnRequest;
 import com.tankarena.match.PowerUpSpawner;
 import com.tankarena.math.RectBounds;
 import com.tankarena.math.Vector2D;
+import com.tankarena.model.ShieldPowerUp;
 import com.tankarena.model.Tank;
 
 import java.io.IOException;
@@ -34,6 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
@@ -61,15 +66,35 @@ public final class AiMapTests {
         testLoadAllOfficialMaps();
         testDualStageClasspathAndCustomMapLoading();
         testMapFormatAndWindowsPathValidationErrors();
+        testArenaMapGridDimensions();
         testMatchSessionBestOfThreeAndReentrancy();
         testRestartCurrentRound();
         testPowerUpSpawnerScheduling();
         testAiStrategiesTurretAlignmentAndRicochetGeometry();
+        testCrossfireRicochetWithPhysicsEngine();
         testAiNavigationAntiOscillationAndSupplyCooldown();
         testRoundTwoReviewRegressions();
         testSupplyStallTimeout();
+        testLiveSupplyPriorityAndFallback();
+        testLiveSupplyTargetHysteresis();
+        testRicochetRejectsSelfHit();
         testCornerLineOfSight();
         System.out.println("[PASS] AiMapTests 全部断言通过");
+    }
+
+    /** 验证地图构造器拒绝行数不符、列宽不符和空引用行。 */
+    private static void testArenaMapGridDimensions() {
+        Vector2D spawn = Vector2D.of(20.0, 20.0);
+        for (List<String> invalidRows : List.of(List.<String>of(), List.of("."), Arrays.asList((String) null))) {
+            boolean rejected = false;
+            try {
+                new ArenaMap("invalid_grid", "无效网格", 2, 1, 40, invalidRows,
+                        List.of(), spawn, spawn, List.of(), List.of(), List.of());
+            } catch (IllegalArgumentException expected) {
+                rejected = true;
+            }
+            assert rejected : "地图构造器应拒绝无效网格行 " + invalidRows;
+        }
     }
 
     /**
@@ -554,6 +579,127 @@ public final class AiMapTests {
         }
     }
 
+    /** 验证交叉火力上的固定角、困难 AI 选角与贴墙修正均通过静止实弹验证。 */
+    private static void testCrossfireRicochetWithPhysicsEngine() {
+        ArenaMap map = new TextMapLoader(resolveProjectMapsDirectory()).loadOrDefault("01_crossfire");
+        double[][] samples = {
+                {660, 380, 340, 260, 124},
+                {380, 100, 180, 220, 128},
+                {540, 100, 420, 420, 160},
+                {380, 460, 60, 100, 120},
+                {900, 540, 460, 100, 132},
+                {900, 100, 700, 420, 120}
+        };
+        boolean selfDamageEnabled = GameConfig.isSelfDamageEnabled();
+        GameConfig.setSelfDamageEnabled(false);
+        try {
+            for (double[] sample : samples) {
+                Vector2D origin = Vector2D.of(sample[0], sample[1]);
+                Vector2D target = Vector2D.of(sample[2], sample[3]);
+                double fixedAngle = Math.toRadians(sample[4]);
+                Vector2D muzzle = origin.add(Vector2D.fromAngle(fixedAngle).scale(Tank.MUZZLE_OFFSET_PIXELS));
+                if (origin.equals(Vector2D.of(900, 540))) {
+                    assert CollisionResolver.collidesWithAnyWall(muzzle, GameConfig.BULLET_RADIUS, map.getWallBounds())
+                            : "该样本应从需要物理引擎修正的炮口坐标发射";
+                }
+                // (900,100) 到 (700,420) 的旧预测角 120° 实际为零跳命中。
+                int expectedBounces = origin.equals(Vector2D.of(900, 100)) ? 0 : 1;
+                assert countBouncesOnStationaryHit(map, origin, target, fixedAngle, false) == expectedBounces
+                        : "指定角度的实弹反弹次数不符，起点=" + origin + "，角度=" + sample[4];
+
+                GameWorld world = new GameWorld();
+                world.loadMap(map);
+                Tank shooter = new Tank("ricochet-ai", Team.RED, origin);
+                world.addTank(shooter);
+                world.addTank(new Tank("ricochet-target", Team.BLUE, target));
+                HardAiStrategy strategy = new HardAiStrategy(map);
+                double step = GameConfig.FIXED_TIME_STEP;
+                ControlCommand aim = strategy.computeCommand(shooter, world, step);
+                assert aim.hasExplicitAimAngle() : "困难 AI 应输出明确瞄准角";
+                double angle = aim.getAimAngleRadians();
+                shooter.setTurretAngle(angle);
+                assert strategy.computeCommand(shooter, world, step).isFiring() : "缓存角复核后应允许射击";
+                assert countBouncesOnStationaryHit(map, origin, target, angle, false) == 1
+                        : "困难 AI 选角必须经一次反弹实弹命中，起点=" + origin + "，角度=" + Math.toDegrees(angle);
+            }
+        } finally {
+            GameConfig.setSelfDamageEnabled(selfDamageEnabled);
+        }
+    }
+
+    /**
+     * 让发射坦克保持静止并经物理引擎开火一帧，统计指定坦克受伤前的反弹事件数。
+     *
+     * @param map 实弹模拟使用的地图
+     * @param origin 发射坦克中心坐标
+     * @param target 静止目标中心坐标
+     * @param angle 发射角（弧度）
+     * @param observeShooter 是否观察射手受伤，关闭时观察敌方受伤
+     * @return 命中时的反弹次数，未命中或已二次反弹时返回 {@code -1}
+     */
+    private static int countBouncesOnStationaryHit(
+            ArenaMap map, Vector2D origin, Vector2D target, double angle, boolean observeShooter
+    ) {
+        GameWorld world = new GameWorld();
+        world.loadMap(map);
+        Tank shooter = new Tank("ricochet-ai", Team.RED, origin);
+        Tank enemy = new Tank("ricochet-target", Team.BLUE, target);
+        world.addTank(shooter);
+        world.addTank(enemy);
+        AtomicInteger bounces = new AtomicInteger();
+        world.getEventBus().subscribe(event -> {
+            if (event.getType() == GameEventType.BULLET_BOUNCED) {
+                bounces.incrementAndGet();
+            }
+        });
+        shooter.setTurretAngle(angle);
+        shooter.setController((tank, battle, step) -> ControlCommand.withAim(Direction.NONE, true, angle));
+        PhysicsEngine physics = new PhysicsEngine(world);
+        Tank observedTank = observeShooter ? shooter : enemy;
+        int healthBefore = observedTank.getHealth();
+        int maxFrames = (int) Math.ceil(GameConfig.BULLET_MAX_LIFETIME_SECONDS / GameConfig.FIXED_TIME_STEP);
+        for (int frame = 0; frame <= maxFrames; frame++) {
+            physics.step(GameConfig.FIXED_TIME_STEP);
+            shooter.setController(null);
+            if (bounces.get() > 1) {
+                break;
+            }
+            if (observedTank.getHealth() < healthBefore) {
+                return bounces.get();
+            }
+            if (world.getBullets().isEmpty()) {
+                break;
+            }
+        }
+        return -1;
+    }
+
+    /** 验证真实炮弹先命中射手时，开启自伤会使相同的跳弹角复核失败。 */
+    private static void testRicochetRejectsSelfHit() {
+        ArenaMap map = new TextMapLoader(resolveProjectMapsDirectory()).loadOrDefault("01_crossfire");
+        Vector2D origin = Vector2D.of(60, 60);
+        Vector2D target = Vector2D.of(220, 180);
+        double angle = Math.toRadians(148);
+        boolean previousSelfDamage = GameConfig.isSelfDamageEnabled();
+        try {
+            // 直接复核指定角，避免困难策略的直射优先级和扫描选角影响此用例。
+            var validator = Class.forName("com.tankarena.ai.AiTactics").getDeclaredMethod(
+                    "isOneBounceAngleHittingTarget", ArenaMap.class, Vector2D.class, Vector2D.class, double.class);
+            validator.setAccessible(true);
+            GameConfig.setSelfDamageEnabled(false);
+            assert countBouncesOnStationaryHit(map, origin, target, angle, false) == 1 : "关闭自伤时应一跳命中敌方";
+            assert (boolean) validator.invoke(null, map, origin, target, angle) : "关闭自伤时应接受该发射角";
+
+            GameConfig.setSelfDamageEnabled(true);
+            assert countBouncesOnStationaryHit(map, origin, target, angle, true) == 1 : "开启自伤时应先一跳命中射手";
+            assert !(boolean) validator.invoke(null, map, origin, target, angle) : "开启自伤时应拒绝该发射角";
+        } catch (ReflectiveOperationException exception) {
+            throw new AssertionError("无法复核指定跳弹角", exception);
+        } finally {
+            GameConfig.setSelfDamageEnabled(previousSelfDamage);
+        }
+    }
+
     /**
      * 复现并验证 Review 中提出的两类确定性死循环振荡反例已彻底根治：
      * 1. 04_twin_pillars 中 AI 在 (396, 176)、敌人在 (100, 300) 时稳定绕过柱体无两帧振荡；
@@ -750,11 +896,12 @@ public final class AiMapTests {
         Tank sealedRed = new Tank("ai-sealed", Team.RED, Vector2D.of(220.0, 140.0));
         sealedWorld.addTank(sealedBlue);
         sealedWorld.addTank(sealedRed);
+        sealedWorld.addPowerUp(new ShieldPowerUp("sealed-shield", sealedMap.getPowerUpSpawns().get(0)));
         HardAiStrategy sealedHard = new HardAiStrategy(sealedMap);
         for (int frame = 0; frame < 120; frame++) {
             ControlCommand cmd = sealedHard.computeCommand(sealedRed, sealedWorld, dt);
             if (frame == 0) {
-                assert cmd.getMoveVector().getX() > 0.0 : "首帧就应跳过左侧密闭补给点并向右追敌";
+                assert cmd.getMoveVector().getX() > 0.0 : "首帧就应跳过左侧密闭道具及补给点并向右追敌";
             }
             sealedRed.setPosition(sealedRed.getPosition().add(cmd.getMoveVector().scale(GameConfig.TANK_MOVE_SPEED * dt)));
         }
@@ -868,6 +1015,82 @@ public final class AiMapTests {
             }
         }
         throw new AssertionError("停滞满 2.5 秒后应解除补给锁定并向右追敌");
+    }
+
+    /** 验证实物道具优先于已锁定的静态点，并在道具失效、超出范围或追踪停滞时回退。 */
+    private static void testLiveSupplyPriorityAndFallback() {
+        List<String> lines = createValidBaseLines();
+        lines.set(7, "#.1.....P............2.#");
+        ArenaMap map;
+        try {
+            map = TextMapLoader.parseLines("live_supply", "真实补给测试图", lines);
+        } catch (MapParseException ex) {
+            throw new AssertionError("构造真实补给地图失败", ex);
+        }
+        GameWorld world = new GameWorld();
+        world.loadMap(map);
+        Tank red = new Tank("ai-live-supply", Team.RED, Vector2D.of(460, 300));
+        world.addTank(red);
+        world.addTank(new Tank("p1", Team.BLUE, map.getPlayerTwoSpawn()));
+        HardAiStrategy strategy = new HardAiStrategy(map);
+        double step = GameConfig.FIXED_TIME_STEP;
+        assert strategy.computeCommand(red, world, step).getMoveVector().getX() < 0.0 : "无道具时应向左巡查 P 点";
+
+        ShieldPowerUp inactive = new ShieldPowerUp("expired", Vector2D.of(460, 340));
+        inactive.destroy();
+        world.addPowerUp(inactive);
+        world.addPowerUp(new ShieldPowerUp("outside-radius", Vector2D.of(660, 300)));
+        world.addPowerUp(new ShieldPowerUp("radius-edge", Vector2D.of(460, 120)));
+        ShieldPowerUp nearest = new ShieldPowerUp("closest", Vector2D.of(540, 300));
+        world.addPowerUp(nearest);
+
+        assert strategy.computeCommand(red, world, step).getMoveVector().getX() > 0.0
+                : "最近的存活道具应抢占已锁定的静态 P 点";
+        nearest.destroy();
+        assert strategy.computeCommand(red, world, step).getMoveVector().getY() < 0.0
+                : "应跳过已销毁和超出半径的道具，追踪恰在感知边界的道具";
+
+        // 不应用移动指令，模拟到第二枚道具的路径持续受阻。
+        assert strategy.computeCommand(red, world, 2.5).getMoveVector().getX() < 0.0
+                : "追踪道具停滞后应回到静态 P 点巡查";
+        assert strategy.computeCommand(red, world, step).getMoveVector().getX() < 0.0
+                : "冷却期间不应立即重新追踪已停滞的道具";
+    }
+
+    /** 验证两枚道具距离排名互换时，困难 AI 仍沿同一路径追踪首次锁定的道具。 */
+    private static void testLiveSupplyTargetHysteresis() {
+        ArenaMap map = new TextMapLoader(resolveProjectMapsDirectory()).loadOrDefault("01_crossfire");
+        GameWorld world = new GameWorld();
+        GameWorld singlePowerUpWorld = new GameWorld();
+        Vector2D start = Vector2D.of(310, 74);
+        Vector2D firstTarget = Vector2D.of(220, 220);
+        Vector2D secondTarget = Vector2D.of(140, 100);
+        Tank red = new Tank("ai-two-supplies", Team.RED, start);
+        Tank enemy = new Tank("p1", Team.BLUE, map.getPlayerOneSpawn());
+        for (GameWorld battle : List.of(world, singlePowerUpWorld)) {
+            battle.loadMap(map);
+            battle.addTank(red);
+            battle.addTank(enemy);
+            battle.addPowerUp(new ShieldPowerUp("first", firstTarget));
+        }
+        world.addPowerUp(new ShieldPowerUp("second", secondTarget));
+
+        HardAiStrategy strategy = new HardAiStrategy(map);
+        HardAiStrategy singleTargetStrategy = new HardAiStrategy(map);
+        double step = GameConfig.FIXED_TIME_STEP;
+        boolean distancesReversed = false;
+        for (int frame = 0; frame < 90; frame++) {
+            Vector2D position = red.getPosition();
+            distancesReversed |= position.distanceTo(secondTarget) < position.distanceTo(firstTarget);
+            ControlCommand actual = strategy.computeCommand(red, world, step);
+            ControlCommand expected = singleTargetStrategy.computeCommand(red, singlePowerUpWorld, step);
+            assert actual.getMoveVector().equals(expected.getMoveVector()) : "道具距离排名互换后仍应保持锁定，帧=" + frame;
+            Vector2D displacement = actual.getMoveVector().scale(GameConfig.TANK_MOVE_SPEED * step);
+            red.setPosition(CollisionResolver.resolveTankMovement(position, displacement, red.getRadius(), map.getWallBounds()));
+        }
+        assert distancesReversed : "用例应实际经历另一枚道具更近的帧";
+        assert red.getPosition().distanceTo(firstTarget) < start.distanceTo(firstTarget) - 40.0
+                : "多步移动后应显著接近首次锁定的道具";
     }
 
     /**
