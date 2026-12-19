@@ -641,7 +641,7 @@ public final class ArenaCanvas extends JPanel {
                         powerUp.getId(),
                         powerUp.getType(),
                         powerUp.getPosition(),
-                        animationTimeSeconds * 2.0
+                        powerUp.getPulsePhase()
                 ));
             }
         }

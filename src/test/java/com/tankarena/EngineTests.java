@@ -16,15 +16,17 @@ import com.tankarena.event.GameEventType;
 import com.tankarena.math.RectBounds;
 import com.tankarena.math.Vector2D;
 import com.tankarena.model.Bullet;
+import com.tankarena.model.PowerUp;
 import com.tankarena.model.Tank;
 import com.tankarena.model.Wall;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * 成员 A 负责的核心公共契约、领域实体与引擎模块单元测试套件。
- * 覆盖 {@code config}、{@code math}、{@code event}、{@code controller} 及 {@code model} 实体（{@code Wall}、{@code Bullet}、{@code Tank} 等）。
+ * 覆盖 {@code config}、{@code math}、{@code event}、{@code controller} 及 {@code model} 实体（{@code Wall}、{@code Bullet}、{@code Tank}、{@code PowerUp} 等）。
  */
 public final class EngineTests {
 
@@ -49,6 +51,7 @@ public final class EngineTests {
         testWallStaticInvariantsAndCollision();
         testBulletEntityBounceTrailAndLifecycle();
         testTankCombatTurretInterpolationAndLifecycle();
+        testPowerUpBaseEntityContractAndLifecycle();
         System.out.println("[PASS] EngineTests 全部断言通过");
     }
 
@@ -732,5 +735,170 @@ public final class EngineTests {
             caughtZeroAmmo = true;
         }
         assert caughtZeroAmmo : "非正散射弹药数应抛出 IllegalArgumentException";
+    }
+
+    /**
+     * 验证抽象道具基类 {@link PowerUp} 的多态契约、悬浮相位推进与防溢出、销毁后惰性不变量及非法参数拦截。
+     */
+    private static void testPowerUpBaseEntityContractAndLifecycle() {
+        PowerUp stubPowerUp = new PowerUp("powerup-1", PowerUpType.SHIELD, Vector2D.of(320.0, 240.0)) {
+            @Override
+            public void applyTo(Tank tank) {
+                Objects.requireNonNull(tank, "目标坦克不能为空");
+                tank.addShieldCharge();
+            }
+        };
+
+        assert stubPowerUp.getId().equals("powerup-1") : "道具编号应为 powerup-1";
+        assert stubPowerUp.getType() == PowerUpType.SHIELD : "道具类型应为 SHIELD";
+        assert Math.abs(stubPowerUp.getRadius() - GameConfig.POWER_UP_RADIUS) < EPSILON
+                : "道具碰撞半径应等于 GameConfig.POWER_UP_RADIUS";
+        assert stubPowerUp.isActive() && stubPowerUp.getPulsePhase() == 0.0 : "新建道具应存活且初始相位为 0";
+
+        // 1. 相位正常推进、完整 2π 周期回绕、-0.0 归正与极大步长不溢出为 NaN。
+        stubPowerUp.update(-0.0);
+        assert Double.doubleToRawLongBits(stubPowerUp.getPulsePhase()) == 0L : "-0.0 步长应保持 +0.0 相位";
+        stubPowerUp.update(0.5);
+        assert Math.abs(stubPowerUp.getPulsePhase() - 1.6) < EPSILON : "0.5 秒后相位应为 1.6 弧度";
+        stubPowerUp.update(2.0);
+        double expectedWrapped = (1.6 + 6.4) % (Math.PI * 2.0);
+        assert Math.abs(stubPowerUp.getPulsePhase() - expectedWrapped) < EPSILON
+                : "跨越 2π 后相位应按模 2π 精确回绕";
+        stubPowerUp.update(Double.MAX_VALUE);
+        assert Double.isFinite(stubPowerUp.getPulsePhase())
+                && stubPowerUp.getPulsePhase() >= 0.0
+                && stubPowerUp.getPulsePhase() < Math.PI * 2.0
+                : "极大有限步长推进后相位仍应有限并位于 [0, 2π)";
+
+        // 2. 存活态 setPosition、圆形拾取边界（29px 相切 / 29.01px 相离）与多态 applyTo。
+        stubPowerUp.setPosition(Vector2D.of(340.0, 260.0));
+        assert stubPowerUp.getPosition().equals(Vector2D.of(340.0, 260.0)) : "存活道具 setPosition 应更新坐标";
+
+        double pickupDistance = GameConfig.POWER_UP_RADIUS + GameConfig.TANK_RADIUS;
+        Tank tangentTank = new Tank("tank-tangent", Team.BLUE, Vector2D.of(340.0 + pickupDistance, 260.0));
+        Tank separatedTank = new Tank("tank-far", Team.BLUE, Vector2D.of(340.0 + pickupDistance + 0.01, 260.0));
+        assert stubPowerUp.overlapsCircle(tangentTank) : "相切坦克应触发道具拾取碰撞";
+        assert !stubPowerUp.overlapsCircle(separatedTank) : "超出半径之和的坦克不应触发拾取碰撞";
+
+        stubPowerUp.applyTo(tangentTank);
+        assert tangentTank.getShieldCharges() == 1 : "多态 applyTo 应为坦克施加增益";
+
+        // 存活态非法步长与坐标应抛出异常且不篡改状态。
+        double phaseBeforeInvalid = stubPowerUp.getPulsePhase();
+        for (double invalidDt : new double[]{-0.01, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            boolean caughtActiveDt = false;
+            try {
+                stubPowerUp.update(invalidDt);
+            } catch (IllegalArgumentException expected) {
+                caughtActiveDt = true;
+            }
+            assert caughtActiveDt && stubPowerUp.getPulsePhase() == phaseBeforeInvalid
+                    : "存活道具 update 应拦截非法步长且不改变相位: " + invalidDt;
+        }
+        boolean caughtActiveNullPos = false;
+        try {
+            stubPowerUp.setPosition(null);
+        } catch (NullPointerException expected) {
+            caughtActiveNullPos = true;
+        }
+        assert caughtActiveNullPos : "存活道具 setPosition(null) 应抛出 NullPointerException";
+        boolean caughtActiveNanPos = false;
+        try {
+            stubPowerUp.setPosition(Vector2D.of(Double.NaN, 10.0));
+        } catch (IllegalArgumentException expected) {
+            caughtActiveNanPos = true;
+        }
+        assert caughtActiveNanPos : "存活道具 setPosition(NaN) 应抛出 IllegalArgumentException";
+
+        // 3. 销毁后状态惰性不变量（仍先校验参数合法性，再保持坐标与相位不变）。
+        Vector2D posBeforeDestroy = stubPowerUp.getPosition();
+        double phaseBeforeDestroy = stubPowerUp.getPulsePhase();
+        stubPowerUp.destroy();
+        assert !stubPowerUp.isActive() : "destroy 后道具应处于失效状态";
+        stubPowerUp.update(1.0);
+        stubPowerUp.setPosition(Vector2D.of(10.0, 10.0));
+        assert stubPowerUp.getPosition().equals(posBeforeDestroy)
+                && stubPowerUp.getPulsePhase() == phaseBeforeDestroy
+                : "已销毁道具不应再被 update 或 setPosition 篡改状态";
+
+        boolean caughtDeadNullPos = false;
+        try {
+            stubPowerUp.setPosition(null);
+        } catch (NullPointerException expected) {
+            caughtDeadNullPos = true;
+        }
+        assert caughtDeadNullPos : "已销毁道具 setPosition(null) 仍应抛出 NullPointerException";
+        boolean caughtDeadNanPos = false;
+        try {
+            stubPowerUp.setPosition(Vector2D.of(10.0, Double.POSITIVE_INFINITY));
+        } catch (IllegalArgumentException expected) {
+            caughtDeadNanPos = true;
+        }
+        assert caughtDeadNanPos && stubPowerUp.getPosition().equals(posBeforeDestroy)
+                : "已销毁道具 setPosition(Infinity) 仍应抛出 IllegalArgumentException";
+
+        // 4. 非法构造参数与销毁态非法时间步长拦截（空类型、空白编号、空/非有限坐标、非法步长）。
+        boolean caughtNullType = false;
+        try {
+            new PowerUp("p-null", null, Vector2D.of(10.0, 10.0)) {
+                @Override
+                public void applyTo(Tank tank) {
+                }
+            };
+        } catch (NullPointerException expected) {
+            caughtNullType = true;
+        }
+        assert caughtNullType : "道具类型为 null 应抛出 NullPointerException";
+
+        boolean caughtBlankId = false;
+        try {
+            new PowerUp("  ", PowerUpType.SHIELD, Vector2D.of(10.0, 10.0)) {
+                @Override
+                public void applyTo(Tank tank) {
+                }
+            };
+        } catch (IllegalArgumentException expected) {
+            caughtBlankId = true;
+        }
+        assert caughtBlankId : "空白道具编号应抛出 IllegalArgumentException";
+
+        boolean caughtNullPos = false;
+        try {
+            new PowerUp("p-null-pos", PowerUpType.SHIELD, null) {
+                @Override
+                public void applyTo(Tank tank) {
+                }
+            };
+        } catch (NullPointerException expected) {
+            caughtNullPos = true;
+        }
+        assert caughtNullPos : "道具初始坐标为 null 应抛出 NullPointerException";
+
+        for (Vector2D badPos : List.of(
+                Vector2D.of(Double.NaN, 10.0),
+                Vector2D.of(10.0, Double.POSITIVE_INFINITY)
+        )) {
+            boolean caughtBadPos = false;
+            try {
+                new PowerUp("p-bad-pos", PowerUpType.SHIELD, badPos) {
+                    @Override
+                    public void applyTo(Tank tank) {
+                    }
+                };
+            } catch (IllegalArgumentException expected) {
+                caughtBadPos = true;
+            }
+            assert caughtBadPos : "道具非有限初始坐标应抛出 IllegalArgumentException: " + badPos;
+        }
+
+        for (double invalidDt : new double[]{-0.01, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            boolean caughtInvalidDt = false;
+            try {
+                stubPowerUp.update(invalidDt);
+            } catch (IllegalArgumentException expected) {
+                caughtInvalidDt = true;
+            }
+            assert caughtInvalidDt : "已销毁道具 update 仍应拦截非法时间步长: " + invalidDt;
+        }
     }
 }

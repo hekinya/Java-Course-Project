@@ -232,7 +232,10 @@ classDiagram
     class PowerUp {
         <<abstract>>
         #PowerUpType type
-        +applyTo(Tank tank)*
+        -double pulsePhase
+        +applyTo(Tank tank)* void
+        +getType() PowerUpType
+        +getPulsePhase() double
     }
 
     class ShieldPowerUp {

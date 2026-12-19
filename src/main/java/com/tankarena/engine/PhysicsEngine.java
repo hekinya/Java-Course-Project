@@ -48,7 +48,7 @@ public final class PhysicsEngine {
         }
         updateTanks(deltaSeconds);
         updateBullets(deltaSeconds);
-        updatePowerUps();
+        updatePowerUps(deltaSeconds);
         world.removeInactiveEntities();
     }
 
@@ -214,13 +214,17 @@ public final class PhysicsEngine {
     }
 
     /**
-     * 检测并处理全部坦克对道具的拾取：应用多态增益效果、发布拾取事件并销毁道具。
+     * 推进全部道具的悬浮相位并检测坦克拾取：应用多态增益效果、发布拾取事件并销毁道具。
+     *
+     * @param deltaSeconds 固定时间步长（秒）
      */
-    private void updatePowerUps() {
+    private void updatePowerUps(double deltaSeconds) {
         for (PowerUp powerUp : world.getPowerUps()) {
             if (!powerUp.isActive()) {
                 continue;
             }
+            // 【补齐说明：合并 PR #21】接入 PowerUp 悬浮旋转相位推进，供渲染快照读取。
+            powerUp.update(deltaSeconds);
             for (Tank tank : world.getTanks()) {
                 if (!tank.isActive() || !powerUp.overlapsCircle(tank)) {
                     continue;

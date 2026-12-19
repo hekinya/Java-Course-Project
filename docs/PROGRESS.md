@@ -9,10 +9,10 @@
 | 阶段 | 目标 | 当前状态 |
 | :--- | :--- | :--- |
 | **M0：工程启航与接口契约** | `config` / `math` / `event` / `controller` 公共契约 + 占位类 + 首批单元测试 | **已完成 ✅** |
-| **M1：最小可玩跳弹原型** | `model` / `engine` / `PlayerController` + 简易战场渲染与跳弹 | 下一阶段（待开始） |
-| **M2：完整战斗与多态扩展** | 血量/三局两胜、2P 同屏、3 种多态道具、双阶段 `.txt` 地图 | **成员 B 地图/对局/道具调度已完成 ✅**（待成员 A 联调） |
-| **M3：人机 AI 与视听质感** | 3 档 `AiStrategy`、菜单/结算/排行榜 UI、合成音效、战绩读写 | **成员 B（AI）与成员 C（UI/存储）均已完成 ✅**（待成员 A 引擎就绪后联调 `MainFrame`） |
-| **M4：联调验收与答辩交付** | 压力测试、全仓库规范审计、JAR 打包、课设报告与答辩演示 | 待开始 |
+| **M1：最小可玩跳弹原型** | `model` / `engine` / `PlayerController` + 简易战场渲染与跳弹 | **已完成 ✅**（引擎、多态道具、主窗口与入口已补齐） |
+| **M2：完整战斗与多态扩展** | 血量/三局两胜、2P 同屏、3 种多态道具、双阶段 `.txt` 地图 | **已完成 ✅**（成员 B 与引擎联调均已完成） |
+| **M3：人机 AI 与视听质感** | 3 档 `AiStrategy`、菜单/结算/排行榜 UI、合成音效、战绩读写 | **已完成 ✅**（AI/UI/存储已接入 `MainFrame`；音效按确认跳过） |
+| **M4：联调验收与答辩交付** | 压力测试、全仓库规范审计、JAR 打包、课设报告与答辩演示 | **部分完成**（联调已通，压力测试/规范审计/JAR 打包/报告待办） |
 
 ---
 
@@ -38,8 +38,8 @@
 - [GameEventBus.java](../src/main/java/com/tankarena/event/GameEventBus.java) — 同步观察者事件总线，支持全局与按类型订阅/退订、防重复注册及快照遍历防并发修改
 
 ### 4. `com.tankarena.model` & `com.tankarena.engine`（M0 占位类已完成 ✅）
-- [Tank.java](../src/main/java/com/tankarena/model/Tank.java) — M0 阶段坦克占位契约类（编号、阵营、坐标、炮塔角、存活状态），将在 M1 扩展为继承 `GameEntity` 的完整实体
-- [GameWorld.java](../src/main/java/com/tankarena/engine/GameWorld.java) — M0 阶段战场世界占位契约类（持有 `GameEventBus` 与只读坦克列表视图），将在 M1 扩展完整实体管理
+- [Tank.java](../src/main/java/com/tankarena/model/Tank.java) — M0 阶段坦克占位契约类（编号、阵营、坐标、炮塔角、存活状态）；M1 阶段已重构为继承 `GameEntity` 的完整战斗实体
+- [GameWorld.java](../src/main/java/com/tankarena/engine/GameWorld.java) — M0 阶段战场世界占位契约类（持有 `GameEventBus` 与只读坦克列表视图）；M1 阶段已扩展墙体/炮弹/道具管理与地图装载
 
 ### 5. `com.tankarena.controller`（已完成 ✅）
 - [InputState.java](../src/main/java/com/tankarena/controller/InputState.java) — 框架无关的不可变按键快照 DTO，内置对向按键抵消与八方向合成 `toDirection()`
@@ -48,12 +48,33 @@
 - [PlayerController.java](../src/main/java/com/tankarena/controller/PlayerController.java) — 零 Swing/AWT 依赖的玩家控制器，`volatile` 快照保障跨线程可见性，支持 `resetInput()` 防止按键粘连
 
 ### 6. `src/test/java/com/tankarena/`（已完成 ✅）
-- [EngineTests.java](../src/test/java/com/tankarena/EngineTests.java) — 成员 A 公共契约与引擎断言测试（覆盖 `config`、`math`、`event`、`controller` 及 `GameWorld` 只读视图）
+- [EngineTests.java](../src/test/java/com/tankarena/EngineTests.java) — 成员 A 公共契约、领域实体与引擎断言测试（覆盖 `config`、`math`、`event`、`controller` 以及 `Wall`/`Bullet`/`Tank`/`PowerUp` 与 `GameWorld` 只读视图）
 - [AiMapTests.java](../src/test/java/com/tankarena/AiMapTests.java) — 成员 B AI、地图网格与三局两胜契约测试入口
 - [UiStorageTests.java](../src/test/java/com/tankarena/UiStorageTests.java) — 成员 C 窗口布局、游戏状态与事件展示元数据测试入口
 - [TestRunner.java](../src/test/java/com/tankarena/TestRunner.java) — 纯 `java -ea` 统一测试入口，强制校验 `-ea` 断言已开启并依次委托三个模块套件
 
 > 🎉 **M0 里程碑已全部封板！** 三位成员可基于公共契约无阻塞并行进入 **M1：最小可玩跳弹原型**。
+
+---
+
+## 二之一、M1 引擎、多态道具与主界面联调（已完成 ✅）
+
+### 1. `com.tankarena.model` 多态道具
+- [PowerUp.java](../src/main/java/com/tankarena/model/PowerUp.java) — 抽象道具基类（类型、悬浮相位 `pulsePhase`/`getPulsePhase()`、销毁后惰性不变量，并保留按类型创建子类的 `create(...)` 工厂）
+- [ShieldPowerUp.java](../src/main/java/com/tankarena/model/ShieldPowerUp.java)、[SpeedBoostPowerUp.java](../src/main/java/com/tankarena/model/SpeedBoostPowerUp.java)、[TripleShotPowerUp.java](../src/main/java/com/tankarena/model/TripleShotPowerUp.java) — 护盾 / 加速 / 散射三种多态道具子类
+
+### 2. `com.tankarena.engine`（已完成 ✅）
+- [CollisionResolver.java](../src/main/java/com/tankarena/engine/CollisionResolver.java) — 圆形与 AABB 墙体碰撞、法线、穿透推出、坦克分轴贴墙滑动
+- [PhysicsEngine.java](../src/main/java/com/tankarena/engine/PhysicsEngine.java) — 坦克控制与开火、炮弹子步进与镜面跳弹、命中/击毁、道具拾取与相位推进、领域事件发布
+- [GameLoop.java](../src/main/java/com/tankarena/engine/GameLoop.java) — 与 Swing 无关的 60Hz 固定步长主循环调度器
+- [GameWorld.java](../src/main/java/com/tankarena/engine/GameWorld.java) — 在 M0 契约上追加墙体/炮弹/道具容器与 `loadMap()`、`getWallBounds()`、`removeInactiveEntities()` 等管理方法
+
+### 3. `com.tankarena.ui` 与程序入口（已完成 ✅）
+- [KeyboardInput.java](../src/main/java/com/tankarena/ui/KeyboardInput.java) — 将 Swing 键盘事件翻译为框架无关的 `InputState`（P1：WASD + J；P2：方向键 + Enter/小键盘 0/`/`/右 Shift）
+- [ArenaCanvas.java](../src/main/java/com/tankarena/ui/ArenaCanvas.java) — 战斗主画面：主循环、Java2D 渲染、暂停/结算覆盖层、道具刷新调度与战绩保存
+- [BattleNavigationListener.java](../src/main/java/com/tankarena/ui/BattleNavigationListener.java) — 战斗画面向主窗口发起导航请求的回调接口
+- [MainFrame.java](../src/main/java/com/tankarena/ui/MainFrame.java) — 主窗口与界面导航（主菜单 / 战前部署 / 战斗 / 排行榜 / 操作说明），支持窗口缩放、最大化与 `F11` 全屏切换
+- [TankArenaApplication.java](../src/main/java/com/tankarena/TankArenaApplication.java) — 程序入口 `main`
 
 ---
 
@@ -132,10 +153,11 @@
 
 ## 四、最近一次验证记录
 - **编译命令**：`.\scripts\build.ps1`（JDK 17，UTF-8）
-- **编译结果**：81 个主源码文件 + 4 个测试源码文件全部编译通过，退出码 `0`，零错误零警告。
+- **编译结果**：96 个主源码文件 + 4 个测试源码文件全部编译通过，退出码 `0`，零错误零警告。
 - **测试命令**：`java -ea -cp "out/main;out/test" com.tankarena.TestRunner`
 - **测试结果**：`EngineTests`、`AiMapTests`、`UiStorageTests` 全部断言通过，退出码 `0`。
 - **离屏预览导出**：`java "-Djava.awt.headless=true" -cp out/main com.tankarena.ui.demo.UiScreensPreviewExporter <output-dir>` 成功导出 7 张 `960×648` PNG 验收图（含主菜单彩蛋与全部新增界面）。
+- **M1 联调验证（补充）**：`javac --release 17 -encoding UTF-8` 全量主源码编译通过；临时校验脚本验证直接命中/墙体跳弹/道具拾取/坦克贴墙滑动/固定步长调度/无头画布渲染；真实窗口冒烟验证主菜单进入 1v1 人机战斗与 `F11` 全屏↔还原均正常。
 
 ---
 
